@@ -180,7 +180,7 @@ const (
 // node — элемент плана метода: оператор, условный блок или пропуск поля.
 type node struct {
 	kind nodeKind
-	path string // выражение-путь к значению, например "ae.Time" или "*ae.strP"
+	path string // выражение-путь к значению, например "ae.Time" или "(*ae.strP)"
 	zero string // нулевое значение для nodeZero: 0, "", false, pkg.T{}
 	cond string // условие для nodeIf
 	body []node // вложенные операторы для nodeIf
