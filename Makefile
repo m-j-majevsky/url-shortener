@@ -16,7 +16,7 @@
 #   make cover                           # итоговый процент покрытия (без моков, cmd, migrations)
 #   make cover-html                      # HTML-отчёт покрытия (без моков, cmd, migrations)
 #   make mocks                           # сгенерировать моки через mockery
-#   make generate                        # сгенерировать Reset() по маркерам // generate:reset;
+#   make generate                        # сгенерировать Reset() по маркерам `// generate:reset`
 #   make tidy                            # go mod tidy
 #   make fmt                             # gofmt -s -w по всем файлам проекта
 #   make fmt-imports                     # gofmt + goimports (автоустановка goimports)
@@ -46,8 +46,10 @@ MAIN_PKG := ./cmd/shortener
 # по отдельности (проверено): основной граф проекта и граф cmd/reset,
 # тянущий golang.org/x/tools.
 STATICLINT        := bin/staticlint
-STATICLINT_PKGS   := ./cmd/shortener ./cmd/loadgen ./internal/... ./migrations ./pkg/...
-STATICLINT_PKGS_2 := ./cmd/reset
+STATICLINT_PKGS_0 := ./internal/...
+STATICLINT_PKGS_1 := ./cmd/shortener ./cmd/loadgen 
+STATICLINT_PKGS_2 := ./migrations ./pkg/...
+STATICLINT_PKGS_3 := ./cmd/reset
 
 # Инструменты форматирования
 GOFMT     := gofmt
@@ -119,7 +121,7 @@ mocks:
 # ---- Генератор Reset ----
 
 # Утилита cmd/reset обходит пакеты проекта и генерирует методы Reset()
-# для структур с маркером // generate:reset; (файлы reset.gen.go).
+# для структур с маркером `// generate:reset` (файлы reset.gen.go).
 # Запуск вручную после изменения помеченных структур — по аналогии с mocks:
 # сгенерированные файлы коммитятся, а не собираются на лету.
 # Короткий прогон — go run; go build не нужен, утилита одноразовая.
@@ -171,8 +173,10 @@ loadgen:
 # Сборка и прогон собственного статического анализатора (см. cmd/staticlint).
 staticlint:
 	go build -o $(STATICLINT) ./cmd/staticlint
-	$(STATICLINT) $(STATICLINT_PKGS)
+ 	$(STATICLINT) $(STATICLINT_PKGS_0)
+	$(STATICLINT) $(STATICLINT_PKGS_1)
 	$(STATICLINT) $(STATICLINT_PKGS_2)
+	$(STATICLINT) $(STATICLINT_PKGS_3)
 
 # ---- Очистка ----
 
