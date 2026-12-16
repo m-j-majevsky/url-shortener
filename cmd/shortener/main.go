@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -233,20 +234,48 @@ func main() {
 		svc.StartItemsDeletionProcessor(ctx)
 	}()
 
+	// TLS-конфигурация собирается только при включённом HTTPS: флаг -s /
+	// ENABLE_HTTPS. Ошибка сборки (адрес без порта, сбой генерации ключа)
+	// фатальна — без валидного сертификата сервер в TLS-режиме запускать нельзя.
+	var tlsConfig *tls.Config
+	if cfg.EnableHTTPS {
+		var err error
+		tlsConfig, err = buildTLSConfig(cfg.ServerRunAddress, mainLogger)
+		if err != nil {
+			mainLogger.Fatal("не удалось собрать TLS-конфигурацию",
+				zap.String("event", "building TLS config"),
+				zap.Error(err))
+		}
+	}
+
 	// Создаем сервер явно, поскольку ссылку на него придется использовать для shutdown'а по сигналу от ОС
 	server := &http.Server{
-		Addr:    cfg.ServerRunAddress,
-		Handler: router,
+		Addr:      cfg.ServerRunAddress,
+		Handler:   router,
+		TLSConfig: tlsConfig,
 	}
+
+	// Ошибки сервера (в т.ч. неудавшиеся TLS-рукопожатия) идут в наш
+	// логгер, а не в дефолтный stdlib-лог.
+	serverErrorLog, err := zap.NewStdLogAt(mainLogger, zap.ErrorLevel)
+	if err != nil {
+		mainLogger.Fatal("не удалось создать адаптер лога ошибок сервера", zap.Error(err))
+	}
+	server.ErrorLog = serverErrorLog
 
 	// Сам сервер запускаем фоном; ошибка запуска (например, занятый порт) отправляется
 	// в канал, из которого её читает main, — иначе ошибка терялась бы в горутине:
 	// сервис оставался бы живым, но не отвечающим на запросы.
 	serverLogger.Info("сервис запущен", zap.String("address", server.Addr),
-		zap.String("event", "starting server"))
+		zap.String("event", "starting server"),
+		zap.Bool("https", cfg.EnableHTTPS))
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- server.ListenAndServe()
+		if server.TLSConfig != nil {
+			errCh <- server.ListenAndServeTLS("", "")
+		} else {
+			errCh <- server.ListenAndServe()
+		}
 	}()
 
 	// Блокируем main, пока не придёт сигнал или ошибка запуска сервера
