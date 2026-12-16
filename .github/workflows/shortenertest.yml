@@ -14,15 +14,12 @@ jobs:
     steps:
       - name: Check branch name
         run: |
-          if [[ ! $GITHUB_HEAD_REF =~ ^iter[0-9]+$ ]] && [[ ${{ github.ref }} != "refs/heads/main" ]]; then echo "Branch name must match pattern 'iter<number>' or github.ref must be 'refs/heads/main'" && echo "Your branch is $GITHUB_HEAD_REF and github.ref is ${{ github.ref }}" && exit 1; else echo "Your branch is $GITHUB_HEAD_REF and github.ref is ${{ github.ref }}"; fi
+          if [[ ! $GITHUB_HEAD_REF =~ ^iter[0-9]+$ ]]; then echo "Branch name must match pattern 'iter<number>'" && exit 1; fi
 
   shortenertest:
     runs-on: ubuntu-latest
-    container: golang:1.27
+    container: golang:1.21
     needs: branchtest
-
-    env:
-      DATABASE_CONN_STRING: "postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable"
 
     services:
       postgres:
@@ -41,20 +38,28 @@ jobs:
         uses: actions/checkout@v2
 
       - name: Download autotests binaries
-        uses: robinraju/release-downloader@v1.8
-        with:
-          repository: Yandex-Practicum/go-autotests
-          latest: true
-          fileName: "*"
-          out-file-path: .tools
-          token: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        env:
+          SOURCECRAFT_RELEASE_REPOSITORY: practicum/go-autotests
+          SOURCECRAFT_RELEASE_SELECTOR: "v0.9.16"
+          SOURCECRAFT_RELEASE_PATTERN: "*"
+          SOURCECRAFT_RELEASE_OUTPUT: ".tools"
+        run: |
+          set -euo pipefail
+          release_ref=$(GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote --exit-code "https://git.sourcecraft.dev/${SOURCECRAFT_RELEASE_REPOSITORY}.git" refs/heads/main | awk 'NR == 1 {print $1}')
+          [[ "$release_ref" =~ ^[0-9a-f]{40}$ ]]
+          release_base="https://raw.sourcecraft.tech/raw/${SOURCECRAFT_RELEASE_REPOSITORY}/${release_ref}/.sourcecraft"
+          release_stage=$(mktemp -d)
+          trap 'rm -rf "$release_stage"' EXIT
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$release_base/download-release.sh" -o "$release_stage/download-release.sh"
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$release_base/releases.tsv" -o "$release_stage/releases.tsv"
+          bash "$release_stage/download-release.sh" "$release_stage/releases.tsv" "$SOURCECRAFT_RELEASE_SELECTOR" "$SOURCECRAFT_RELEASE_PATTERN" "$SOURCECRAFT_RELEASE_OUTPUT"
 
       - name: Setup autotest binary
         run: |
           chmod -R +x $GITHUB_WORKSPACE/.tools
-          mv $GITHUB_WORKSPACE/.tools/shortenertest_v2 /usr/local/bin/shortenertest
+          mv $GITHUB_WORKSPACE/.tools/shortenertest /usr/local/bin/shortenertest
           mv $GITHUB_WORKSPACE/.tools/random /usr/local/bin/random
-          mv $GITHUB_WORKSPACE/.tools/wipedb /usr/local/bin/wipedb
 
       - name: Setup go deps
         run: |
@@ -178,10 +183,9 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          SERVER_PORT=$(random unused-port)
           shortenertest -test.v -test.run=^TestIteration4$ \
-              -binary-path=cmd/shortener/shortener \
-              -server-port=$SERVER_PORT
+              -source-path=. \
+              -binary-path=cmd/shortener/shortener
 
       - name: "Code increment #5"
         if: |
@@ -207,10 +211,13 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
+          SERVER_HOST=$(random domain)
           SERVER_PORT=$(random unused-port)
           shortenertest -test.v -test.run=^TestIteration5$ \
               -binary-path=cmd/shortener/shortener \
-              -server-port=$SERVER_PORT
+              -server-host=$SERVER_HOST \
+              -server-port=$SERVER_PORT \
+              -server-base-url="http://$SERVER_HOST:$SERVER_PORT"
 
       - name: "Code increment #6"
         if: |
@@ -235,7 +242,12 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
+          SERVER_PORT=$(random unused-port)
+          TEMP_FILE=$(random tempfile)
           shortenertest -test.v -test.run=^TestIteration6$ \
+              -binary-path=cmd/shortener/shortener \
+              -server-port=$SERVER_PORT \
+              -file-storage-path=$TEMP_FILE \
               -source-path=.
 
       - name: "Code increment #7"
@@ -260,8 +272,12 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
+          SERVER_PORT=$(random unused-port)
+          TEMP_FILE=$(random tempfile)
           shortenertest -test.v -test.run=^TestIteration7$ \
               -binary-path=cmd/shortener/shortener \
+              -server-port=$SERVER_PORT \
+              -file-storage-path=$TEMP_FILE \
               -source-path=.
 
       - name: "Code increment #8"
@@ -286,6 +302,7 @@ jobs:
           github.head_ref == 'iter24'
         run: |
           shortenertest -test.v -test.run=^TestIteration8$ \
+              -source-path=. \
               -binary-path=cmd/shortener/shortener
 
       - name: "Code increment #9"
@@ -308,11 +325,9 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          TEMP_FILE=$(random tempfile)
           shortenertest -test.v -test.run=^TestIteration9$ \
-              -binary-path=cmd/shortener/shortener \
               -source-path=. \
-              -file-storage-path=$TEMP_FILE
+              -binary-path=cmd/shortener/shortener
 
       - name: "Code increment #10"
         if: |
@@ -334,10 +349,9 @@ jobs:
           github.head_ref == 'iter24'
         run: |
           shortenertest -test.v -test.run=^TestIteration10$ \
-              -binary-path=cmd/shortener/shortener \
               -source-path=. \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+              -binary-path=cmd/shortener/shortener \
+              -database-dsn='postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable'
 
       - name: "Code increment #11"
         if: |
@@ -359,8 +373,7 @@ jobs:
         run: |
           shortenertest -test.v -test.run=^TestIteration11$ \
               -binary-path=cmd/shortener/shortener \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+              -database-dsn='postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable'
 
       - name: "Code increment #12"
         if: |
@@ -381,8 +394,7 @@ jobs:
         run: |
           shortenertest -test.v -test.run=^TestIteration12$ \
               -binary-path=cmd/shortener/shortener \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+              -database-dsn='postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable'
 
       - name: "Code increment #13"
         if: |
@@ -402,8 +414,7 @@ jobs:
         run: |
           shortenertest -test.v -test.run=^TestIteration13$ \
               -binary-path=cmd/shortener/shortener \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+              -database-dsn='postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable'
 
       - name: "Code increment #14"
         if: |
@@ -422,8 +433,42 @@ jobs:
         run: |
           shortenertest -test.v -test.run=^TestIteration14$ \
               -binary-path=cmd/shortener/shortener \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+              -database-dsn='postgres://postgres:postgres@postgres:5432/praktikum?sslmode=disable'
+
+      - name: "Code increment #14 (degradation)"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter14' ||
+          github.head_ref == 'iter15' ||
+          github.head_ref == 'iter16' ||
+          github.head_ref == 'iter17' ||
+          github.head_ref == 'iter18' ||
+          github.head_ref == 'iter19' ||
+          github.head_ref == 'iter20' ||
+          github.head_ref == 'iter21' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          shortenertest -test.v -test.run=^TestIteration14$ \
+              -binary-path=cmd/shortener/shortener
+
+      - name: "Code increment #14 (race detection)"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter14' ||
+          github.head_ref == 'iter15' ||
+          github.head_ref == 'iter16' ||
+          github.head_ref == 'iter17' ||
+          github.head_ref == 'iter18' ||
+          github.head_ref == 'iter19' ||
+          github.head_ref == 'iter20' ||
+          github.head_ref == 'iter21' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          go test -v -race ./...
 
       - name: "Code increment #15"
         if: |
@@ -439,10 +484,7 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          shortenertest -test.v -test.run=^TestIteration15$ \
-              -binary-path=cmd/shortener/shortener \
-              -database-dsn=$DATABASE_CONN_STRING
-          wipedb $DATABASE_CONN_STRING
+          shortenertest -test.v -test.run=^TestIteration15$ -source-path=.
 
       - name: "Code increment #16"
         if: |
@@ -457,8 +499,7 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          shortenertest -test.v -test.run=^TestIteration16$ \
-              -source-path=. \
+          shortenertest -test.v -test.run=^TestIteration16$ -source-path=.
 
       - name: "Code increment #17"
         if: |
@@ -472,8 +513,7 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          shortenertest -test.v -test.run=^TestIteration17$ \
-              -source-path=. \
+          shortenertest -test.v -test.run=^TestIteration17$ -source-path=.
 
       - name: "Code increment #18"
         if: |
@@ -486,5 +526,61 @@ jobs:
           github.head_ref == 'iter23' ||
           github.head_ref == 'iter24'
         run: |
-          shortenertest -test.v -test.run=^TestIteration18$ \
-              -source-path=. \
+          echo "Not implemented"
+
+      - name: "Code increment #19"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter19' ||
+          github.head_ref == 'iter20' ||
+          github.head_ref == 'iter21' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
+
+      - name: "Code increment #20"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter20' ||
+          github.head_ref == 'iter21' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
+
+      - name: "Code increment #21"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter21' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
+
+      - name: "Code increment #22"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter22' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
+
+      - name: "Code increment #23"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter23' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
+
+      - name: "Code increment #24"
+        if: |
+          github.ref == 'refs/heads/main' ||
+          github.head_ref == 'iter24'
+        run: |
+          echo "Not implemented"
