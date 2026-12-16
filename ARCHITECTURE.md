@@ -346,7 +346,7 @@ PostgreSQL, включая точную копию удалённой строк
 
 ## Graceful shutdown
 
-Последовательность при получении SIGINT/SIGTERM:
+Последовательность при получении SIGINT/SIGTERM/SIGQUIT:
 
 1. Отмена сигнального контекста → `server.Shutdown` (до `ShutdownTimeout` = 10 с).
 2. `StopItemsDeletionProcessor` — закрытие очереди удалений; процессор

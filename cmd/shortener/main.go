@@ -139,7 +139,7 @@ func main() {
 	auditor := audit.NewBroadcaster(auditLogger, auditObservers...)
 
 	// Создаём контекст с возможностью отмены по сигналу для корректного завершения
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
 
 	var localStorage *repository.LocalStorage
