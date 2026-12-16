@@ -48,8 +48,8 @@ URL, генерирует токен из [0-9a-zA-Z] (base62) длиной 6–
 - **PostgreSQL** — если задан `DATABASE_DSN`; миграции накатываются автоматически
   при старте;
 - **локальное** (`LocalStorage`) — если `DATABASE_DSN` не задан. При заданном
-  `FILE_STORAGE_PATH` состояние сохраняется в файл при завершении работы
-  и загружается при старте; без `FILE_STORAGE_PATH` хранилище живёт только
+  `FILE_STORAGE_PATH` состояние атомарно сохраняется в файл при завершении
+  работы (временный файл + rename, см. ARCHITECTURE.md) и загружается при старте; без `FILE_STORAGE_PATH` хранилище живёт только
   в памяти (персистенции нет).
 
 Одновременно работает один инстанс: для режима БД — advisory lock в PostgreSQL,
@@ -328,7 +328,7 @@ postgres://url_shortener:SECRET@localhost:5432/url_shortener?sslmode=disable&poo
 
 | Параметр | Значение | Описание |
 |---|---|---|
-| `ShutdownTimeout` | 10 с | Таймаут graceful shutdown HTTP-сервера |
+| `ShutdownTimeout` | 10 с | Таймаут graceful shutdown HTTP-сервера; запросы, не уложившиеся в таймаут, обрываются (см. ARCHITECTURE.md, «Границы graceful shutdown») |
 | `CookieUserIDTTL` | 24 ч | Время жизни cookie с JWT |
 | `MinTokenLength` | 6 | Минимальная длина токена (base62) |
 | `MaxTokenLength` | 10 | Максимальная длина токена |

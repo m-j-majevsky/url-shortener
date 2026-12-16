@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -116,6 +117,14 @@ func (s *LocalStorage) findUserByToken(tok string) string {
 // SaveToFile сохраняет текущее состояние хранилища в JSON-файл
 // по пути path. Чтение состояния выполняется под блокировкой,
 // поэтому в файл не попадут частично изменённые данные.
+//
+// Запись атомарна: сначала во временный файл в том же каталоге —
+// rename в пределах одной файловой системы атомарен, — с дожимом
+// на диск (fsync) перед переименованием. Прерывание процесса посреди
+// записи не оставляет битого файла состояния: целевой файл либо
+// остаётся с полным предыдущим состоянием, либо ещё не переименован
+// и при следующем старте считается отсутствующим (старт с пустого
+// хранилища). Временные файлы при любой ошибке удаляются.
 func (s *LocalStorage) SaveToFile(path string) error {
 	// Блокировка нужна, чтобы не читать частично изменённые данные из data.
 	s.mu.Lock()
@@ -128,8 +137,46 @@ func (s *LocalStorage) SaveToFile(path string) error {
 		return fmt.Errorf("ошибка маршалинга данных из хранилища: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	dir, base := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	// os.CreateTemp добавляет к шаблону случайный суффикс, поэтому
+	// параллельные вызовы и остатки прошлых сбоев не конфликтуют.
+	tmp, err := os.CreateTemp(dir, base+".tmp")
+	if err != nil {
+		return fmt.Errorf("ошибка создания временного файла состояния хранилища: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("ошибка записи в файл состояния хранилища: %w", err)
+	}
+	// fsync до rename: без него после сбоя питания rename может
+	// увидеть файловую систему, где переименование применилось,
+	// а содержимое файла — нет.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("ошибка дожима на диск файла состояния хранилища: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("ошибка закрытия файла состояния хранилища: %w", err)
+	}
+
+	// os.CreateTemp создаёт файл с правами 0600; сохраняем прежние
+	// права записи os.WriteFile (0644), чтобы поведение не менялось.
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("ошибка установки прав файла состояния хранилища: %w", err)
+	}
+
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("ошибка переименования временного файла состояния в %q: %w", path, err)
 	}
 	return nil
 }
