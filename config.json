@@ -1,1 +1,4 @@
-{"disabled": ["shadow"]}
+{
+  "log_level": "debug",
+  "enable_https": false
+}
