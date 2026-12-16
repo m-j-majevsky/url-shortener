@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -22,7 +23,7 @@ type ApplicationConfig struct {
 	CookieUserIDName  string        // имя cookie, в котором хранится JWT с ID пользователя, выданным клиенту
 	SigningKey        []byte        // ключ подписания JWT
 	CookieUserIDTTL   time.Duration // время жизни cookie, имя которого хранится в CookieUserIDName
-	SaveStateInterval time.Duration // резерв: интервал для таймера сохранения данных в FileStoragePath; сейчас не потребляется
+	EnableHTTPS       bool          // включать TLS: флаг -s / переменная ENABLE_HTTPS — запускать сервер через ListenAndServeTLS
 	ShutdownTimeout   time.Duration // время на graceful shutdown
 	AuditFile         string        // путь к файлу-приёмнику аудита; пусто — аудит в файл отключён
 	AuditURL          string        // URL удалённого приёмника аудита; пусто — аудит на удалённый сервер отключён
@@ -35,7 +36,7 @@ type ApplicationConfig struct {
 // Конфигурация разделена на два слоя:
 //   - readApplicationConfig — слой чтения: считывает значения из env и флагов,
 //     не валидируя их содержимое (единственное исключение — параметр
-//     SAVE_STATE_INTERVAL, требующий интерпретации как time.Duration);
+//     ENABLE_HTTPS, требующий интерпретации как bool);
 //   - validateApplicationConfig — слой валидации: проверяет, что обязательные
 //     параметры непусты, и возвращает итоговую структуру или ошибку.
 //
@@ -75,11 +76,10 @@ func readApplicationConfig() (ApplicationConfig, error) {
 
 	// Шаг 1: жёстко заданные значения по умолчанию — кладутся в дефолты флагов.
 	const (
-		defaultLogLevel  = "info"
-		defaultRunAddr   = ":8080"
-		defaultBaseURL   = "http://localhost:8080"
-		defaultCookieNm  = "user_id_jwt"
-		defaultSaveState = time.Second // дефолт флага -s
+		defaultLogLevel = "info"
+		defaultRunAddr  = ":8080"
+		defaultBaseURL  = "http://localhost:8080"
+		defaultCookieNm = "user_id_jwt"
 	)
 
 	// Дефолт пути dead-letter-файла вычисляется, а не задаётся константой:
@@ -95,10 +95,7 @@ func readApplicationConfig() (ApplicationConfig, error) {
 	flag.StringVar(&cfg.DatabaseDSN, "d", "", "строка подключения к базе данных")
 	flag.StringVar(&cfg.FileStoragePath, "f", "", "путь к файлу сохранённого состояния хранилища")
 	flag.StringVar(&cfg.CookieUserIDName, "u", defaultCookieNm, "имя куки с идентификатором пользователя")
-	// Резерв: параметр не потребляется кодом (состояние сохраняется
-	// через defer saveStateDeferred в main), но флаг сохраняем, чтобы
-	// flag.Parse не падал, если платформа передаёт -s.
-	flag.DurationVar(&cfg.SaveStateInterval, "s", defaultSaveState, "интервал сохранения состояния (зарезервировано, не используется)")
+	flag.BoolVar(&cfg.EnableHTTPS, "s", false, "запускать сервер с поддержкой HTTPS (TLS)")
 	flag.StringVar(&cfg.AuditFile, "audit-file", "", "путь к файловому приёмнику аудита; пустое значение отключает файловый аудит")
 	flag.StringVar(&cfg.AuditURL, "audit-url", "", "URL удалённого приёмника аудита; пустое значение отключает удалённый аудит")
 	flag.StringVar(&cfg.DeadLetterLogFile, "dead-letter-file", defaultDeadLetterFile, "путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)")
@@ -120,15 +117,15 @@ func readApplicationConfig() (ApplicationConfig, error) {
 	// подставляется в cmd/shortener при ErrEmptySigningKey.
 	cfg.SigningKey = []byte(envOr("SIGNING_KEY", ""))
 
-	// SAVE_STATE_INTERVAL — единственный параметр, требующий интерпретации
-	// на слое чтения (time.ParseDuration), поэтому read-слой здесь
-	// возвращает ошибку.
-	if envTickPeriod := envOr("SAVE_STATE_INTERVAL", ""); envTickPeriod != "" {
-		ssp, err := time.ParseDuration(envTickPeriod)
+	// ENABLE_HTTPS — параметр, требующий интерпретации
+	// на слое чтения (strconv.ParseBool), поэтому read-слой здесь
+	// может возвращать ошибку.
+	if envHTTPS := envOr("ENABLE_HTTPS", ""); envHTTPS != "" {
+		enabled, err := strconv.ParseBool(envHTTPS)
 		if err != nil {
-			return cfg, fmt.Errorf("некорректное значение SAVE_STATE_INTERVAL %q: %w", envTickPeriod, err)
+			return cfg, fmt.Errorf("некорректное значение ENABLE_HTTPS %q: %w", envHTTPS, err)
 		}
-		cfg.SaveStateInterval = ssp
+		cfg.EnableHTTPS = enabled
 	}
 
 	// Значения по умолчанию, не параметризуемые извне
