@@ -7,10 +7,9 @@ on:
       - main
 
 jobs:
-
   statictest:
     runs-on: ubuntu-latest
-    container: golang:1.26
+    container: golang:1.27.0
     steps:
       - name: Checkout code
         uses: actions/checkout@v2
@@ -19,7 +18,7 @@ jobs:
         shell: bash
         env:
           SOURCECRAFT_RELEASE_REPOSITORY: practicum/go-autotests
-          SOURCECRAFT_RELEASE_SELECTOR: "v0.10.9"
+          SOURCECRAFT_RELEASE_SELECTOR: "latest"
           SOURCECRAFT_RELEASE_PATTERN: "statictest"
           SOURCECRAFT_RELEASE_OUTPUT: ".tools"
         run: |
