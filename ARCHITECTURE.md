@@ -166,7 +166,7 @@ PostgreSQL, включая точную копию удалённой строк
 
 ### `CookieMiddleware` — аутентификация
 
-Аутентификация по cookie с JWT (HS256, ключ из `SIGNING_KEY`, TTL 24 часа):
+Аутентификация по cookie с JWT (HS256, ключ из `SIGNING_KEY` — переменной окружения или ключа `signing_key` файла конфигурации, TTL 24 часа):
 
 1. Cookie нет или JWT невалиден → регистрируется новый пользователь
    (`CreateUser`), выдаётся новая cookie (`HttpOnly`, `SameSite: Strict`,

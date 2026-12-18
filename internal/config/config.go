@@ -65,28 +65,15 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// helpRequested сообщает, просит ли пользователь справку (-h / -help).
-// Проверка по сырым токенам до разбора флагов: справка должна работать
-// независимо от валидности конфигурационного файла и окружения — это
-// единственный случай, когда явно заданный битый файл не приводит
-// к ошибке запуска.
-func helpRequested(args []string) bool {
-	for _, arg := range args {
-		switch arg {
-		case "-h", "--h", "-help", "--help":
-			return true
-		}
-	}
-	return false
-}
-
 // fileConfig — снимок конфигурационного файла. Поля-указатели отличают
 // «ключ отсутствует» от «ключ равен нулевому значению»: отсутствие ключа
 // не ошибка, значение просто берётся из следующего по приоритету источника.
 //
-// В файл не включены: SIGNING_KEY — секрет, env-переменная по дизайну
-// (секрет в JSON-файле на диске хуже, чем в окружении), и значения,
-// не параметризуемые извне (ShutdownTimeout, CookieUserIDTTL).
+// Ключ signing_key — секрет. Предпочтительный канал для секрета —
+// переменная окружения SIGNING_KEY. Поддержка файла добавлена ради
+// единообразия опций; env перекрывает файл штатным приоритетом.
+// В файл не включены значения, не параметризуемые извне
+// (ShutdownTimeout, CookieUserIDTTL).
 type fileConfig struct {
 	ServerAddress   *string `json:"server_address"`    // аналог флага -a / переменной SERVER_ADDRESS
 	BaseURL         *string `json:"base_url"`          // аналог флага -b / переменной BASE_URL
@@ -98,6 +85,7 @@ type fileConfig struct {
 	AuditFile       *string `json:"audit_file"`        // аналог флага -audit-file / переменной AUDIT_FILE
 	AuditURL        *string `json:"audit_url"`         // аналог флага -audit-url / переменной AUDIT_URL
 	DeadLetterFile  *string `json:"dead_letter_file"`  // аналог флага -dead-letter-file / переменной DEAD_LETTER_FILE
+	SigningKey      *string `json:"signing_key"`       // аналог переменной SIGNING_KEY (флага нет)
 }
 
 // loadFileConfig читает и разбирает файл конфигурации. Пустой путь означает,
@@ -193,7 +181,7 @@ func registerFlags(fs *flag.FlagSet, cfg, def *ApplicationConfig) {
 //
 // Реализация двухпроходная: значения файла нужны до основного парсинга —
 // как дефолты флагов, поэтому флаги разбираются дважды. Первый проход
-// (pre-scan) определяет только путь к файлу; его ошибки игнорируются —
+// (pre-scan) определяет путь к файлу и запрос справки; его ошибки игнорируются —
 // те же некорректные флаги во втором проходе дадут привычное сообщение
 // и завершение процесса. Правило «флаг перекрывает файл» реализуется
 // бесплатно: значения файла подставляются в дефолты флагов, дальше
@@ -210,7 +198,20 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	registerFlags(fsScan, &scanCfg, &scanDef)
 	var scannedPath string
 	registerConfigPathFlags(fsScan, &scannedPath)
+
+	// Справка определяется по результату разбора флагов, а не по сырым
+	// токенам: булевы -h / -help регистрируются только в pre-scan —
+	// в основном проходе они остаются незарегистрированными, и flag-пакет
+	// сам печатает usage и завершает процесс с кодом 0. Если -h оказался
+	// значением другого флага (например, в "-c -h"), value-флаг его
+	// поглощает, справка не считается запрошенной — файл конфигурации
+	// будет прочитан.
+	var scanHelp, scanHelpLong bool
+	fsScan.BoolVar(&scanHelp, "h", false, "показать справку")
+	fsScan.BoolVar(&scanHelpLong, "help", false, "показать справку (синоним -h)")
 	_ = fsScan.Parse(args)
+
+	helpRequested := scanHelp || scanHelpLong
 
 	// Переменная окружения CONFIG перекрывает флаг -c / -config.
 	configPath := envOr("CONFIG", scannedPath)
@@ -234,7 +235,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	// -h не запускает сервер, значения ей не нужны, и справка должна
 	// работать даже при битом пути к конфигурационному файлу.
 	var fc *fileConfig
-	if helpRequested(args) {
+	if helpRequested {
 		fc = &fileConfig{}
 	} else {
 		var err error
@@ -277,10 +278,10 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	cfg.AuditURL = envOr("AUDIT_URL", cfg.AuditURL)
 	cfg.DeadLetterLogFile = envOr("DEAD_LETTER_FILE", cfg.DeadLetterLogFile)
 
-	// Ключ подписи JWT: только из env, флагом не параметризуется.
+	// Ключ подписи JWT: env перекрывает файл, флагом не параметризуется.
 	// Валидация требует непустого значения; хардкод по умолчанию
 	// подставляется в cmd/shortener при ErrEmptySigningKey.
-	cfg.SigningKey = []byte(envOr("SIGNING_KEY", ""))
+	cfg.SigningKey = []byte(envOr("SIGNING_KEY", orString(fc.SigningKey, "")))
 
 	// ENABLE_HTTPS — параметр, требующий интерпретации
 	// на слое чтения (strconv.ParseBool), поэтому read-слой здесь
@@ -301,10 +302,11 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 }
 
 // ErrEmptySigningKey — сигнальная (sentinel) ошибка: ключ подписи JWT
-// не задан, переменная окружения SIGNING_KEY отсутствует или пуста.
+// не задан ни переменной окружения SIGNING_KEY, ни ключом signing_key
+// файла конфигурации.
 // Вызывающий код распознаёт её через errors.Is — например, cmd/shortener
 // в этом случае подставляет резервный ключ по умолчанию.
-var ErrEmptySigningKey = errors.New("SIGNING_KEY не задан (используйте переменную окружения SIGNING_KEY)")
+var ErrEmptySigningKey = errors.New("SIGNING_KEY не задан (используйте переменную окружения SIGNING_KEY или ключ signing_key в файле конфигурации)")
 
 // validateApplicationConfig — слой валидации: проверяет, что обязательные
 // параметры заданы и непусты. Возвращает конфигурацию без изменений

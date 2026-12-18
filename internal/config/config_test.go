@@ -107,30 +107,6 @@ func TestEnvOr(t *testing.T) {
 	assert.Equal(t, "fallback", envOr("CONFIG_TEST_ENV_MISSING", "fallback"))
 }
 
-// TestHelpRequested проверяет распознавание запроса справки по сырым токенам.
-// Кейс «-h как значение флага -c» закрепляет документированное ограничение:
-// helpRequested видит токен -h, хотя семантически это значение флага -c.
-func TestHelpRequested(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want bool
-	}{
-		{"пустые аргументы", nil, false},
-		{"обычные флаги без справки", []string{"-a", ":9090", "-c", "x.json"}, false},
-		{"короткая форма", []string{"-h"}, true},
-		{"длинная форма", []string{"--help"}, true},
-		{"справка среди других флагов", []string{"-a", ":9090", "-help"}, true},
-		{"-h как значение флага -c", []string{"-c", "-h"}, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, helpRequested(tt.args))
-		})
-	}
-}
-
 // TestDefaultsWithoutSources проверяет прозрачность файлового слоя: без -c,
 // без CONFIG и без флагов/env конфигурация собирается из жёстких дефолтов.
 // Этот же кейс гарантирует совместимость с платформенными автотестами,
@@ -194,6 +170,21 @@ func TestFileAgainstFlagAndEnv(t *testing.T) {
 			}),
 		},
 		{
+			name:     "signing_key из файла",
+			fileJSON: `{"signing_key": "file-signing-key"}`,
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.SigningKey = []byte("file-signing-key")
+			}),
+		},
+		{
+			name:     "env SIGNING_KEY перекрывает файл",
+			fileJSON: `{"signing_key": "file-signing-key"}`,
+			env:      map[string]string{"SIGNING_KEY": "env-signing-key"},
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.SigningKey = []byte("env-signing-key")
+			}),
+		},
+		{
 			name: "пустая env равна отсутствующей переменной",
 			args: []string{"-a", ":9090"},
 			env:  map[string]string{"SERVER_ADDRESS": ""},
@@ -240,8 +231,8 @@ func TestFileAgainstFlagAndEnv(t *testing.T) {
 }
 
 // TestExtendedKeysFullStack проверяет ключи за пределами постановки
-// (log_level, cookie_user_id, audit_file, audit_url, dead_letter_file)
-// на всех трёх старших источниках сразу: env сильнее флага, флаг сильнее
+// (log_level, cookie_user_id, signing_key, audit_file, audit_url,
+// dead_letter_file) на всех трёх старших источниках сразу: env сильнее флага, флаг сильнее
 // файла, а значение файла доживает, когда задал его только он.
 func TestExtendedKeysFullStack(t *testing.T) {
 	neutralizeEnv(t)
@@ -249,12 +240,14 @@ func TestExtendedKeysFullStack(t *testing.T) {
 	path := writeConfigFile(t, `{
 		"log_level": "debug",
 		"cookie_user_id": "file_cookie",
+		"signing_key": "file-signing-key",
 		"audit_file": "/tmp/file-audit.log",
 		"audit_url": "http://file-audit.example",
 		"dead_letter_file": "/tmp/file-dead-letter.log"
 	}`)
 
 	t.Setenv("LOG_LEVEL", "error")
+	t.Setenv("SIGNING_KEY", "env-signing-key")
 	t.Setenv("AUDIT_URL", "http://env-audit.example")
 	t.Setenv("DEAD_LETTER_FILE", "/tmp/env-dead-letter.log")
 
@@ -272,6 +265,7 @@ func TestExtendedKeysFullStack(t *testing.T) {
 		w.CookieUserIDName = "flag_cookie"  // флаг сильнее файла
 		w.AuditFile = "/tmp/file-audit.log" // значение задал только файл
 		w.AuditURL = "http://env-audit.example"
+		w.SigningKey = []byte("env-signing-key") // env сильнее файла, флага нет
 		w.DeadLetterLogFile = "/tmp/env-dead-letter.log"
 	})
 	assert.Equal(t, want, cfg)
@@ -427,6 +421,43 @@ func TestEnableHTTPSEnvInvalid(t *testing.T) {
 	assert.Contains(t, err.Error(), "некорректное значение ENABLE_HTTPS")
 }
 
+// TestHelpAsFlagValue закрепляет семантику детекции справки: -h,
+// поглощённый value-флагом (-c / -config), справкой не считается, и файл
+// конфигурации читается на общих основаниях — битый путь или невалидный
+// JSON приводят к ошибке запуска (fail-fast), а не к молчаливому пропуску.
+func TestHelpAsFlagValue(t *testing.T) {
+	t.Run("битый файл из CONFIG не пропускается", func(t *testing.T) {
+		neutralizeEnv(t)
+		path := writeConfigFile(t, "{") // невалидный JSON
+		t.Setenv("CONFIG", path)
+
+		cfg, err := readApplicationConfig([]string{"-c", "-h"})
+		require.Error(t, err)
+		assert.Equal(t, ApplicationConfig{}, cfg)
+		assert.Contains(t, err.Error(), path)
+		assert.Contains(t, err.Error(), "конфигурационный файл")
+	})
+
+	t.Run("без CONFIG значением -c становится сам токен -h", func(t *testing.T) {
+		neutralizeEnv(t)
+
+		_, err := readApplicationConfig([]string{"-c", "-h"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `"-h"`)
+		assert.Contains(t, err.Error(), "конфигурационный файл")
+	})
+
+	t.Run("валидный файл из CONFIG читается без справки", func(t *testing.T) {
+		neutralizeEnv(t)
+		path := writeConfigFile(t, `{"signing_key": "file-signing-key"}`)
+		t.Setenv("CONFIG", path)
+
+		cfg, err := readApplicationConfig([]string{"-c", "-h"})
+		require.NoError(t, err)
+		assert.Equal(t, []byte("file-signing-key"), cfg.SigningKey)
+	})
+}
+
 // validCfg — минимальная конфигурация, проходящая валидацию; кейсы
 // с ошибками меняют ровно одно поле.
 func validCfg() ApplicationConfig {
@@ -517,6 +548,24 @@ func TestLoadApplicationConfig(t *testing.T) {
 		assert.Equal(t, want, cfg)
 	})
 
+	t.Run("signing_key из файла — без env", func(t *testing.T) {
+		neutralizeEnv(t)
+
+		path := writeConfigFile(t, `{"signing_key": "file-signing-key"}`)
+
+		oldArgs := os.Args
+		defer func() { os.Args = oldArgs }()
+		os.Args = []string{"shortener", "-c", path}
+
+		cfg, err := LoadApplicationConfig()
+		require.NoError(t, err)
+
+		want := wantCfg(func(w *ApplicationConfig) {
+			w.SigningKey = []byte("file-signing-key")
+		})
+		assert.Equal(t, want, cfg)
+	})
+
 	t.Run("без SIGNING_KEY — ErrEmptySigningKey", func(t *testing.T) {
 		neutralizeEnv(t)
 
@@ -563,21 +612,16 @@ func TestHelpSubprocess(t *testing.T) {
 		// CONFIG указывает на пустой файл.
 		t.Setenv("CONFIG", writeConfigFile(t, ""))
 		args = []string{"-h"}
-	case "c_h":
-		// Документированное ограничение: -c забирает токен "-h" как значение,
-		// поэтому файл пропускается (helpRequested видит -h), но справка
-		// не показывается — конфигурация собирается из дефолтов без ошибки.
-		t.Setenv("CONFIG", writeConfigFile(t, "{"))
-		args = []string{"-c", "-h"}
 	default:
 		t.Fatalf("неизвестный сценарий: %q", scenario)
 	}
 
 	if _, err := readApplicationConfig(args); err != nil {
-		// Подпроцесс доходит сюда только при регрессии helpRequested:
-		// исправная логика с "-h" в args не возвращает управление из
-		// fs.Parse — flag-пакет завершает процесс раньше. Родительский
-		// тест фиксирует это по содержимому stdout.
+		// Подпроцесс доходит сюда только при регрессии детекции справки:
+		// исправная логика распознаёт -h в pre-scan, а основной проход
+		// завершает процесс изнутри пакета flag раньше, чем управление
+		// вернётся. Родительский тест фиксирует регрессию по содержимому
+		// stdout.
 		fmt.Println("ERR: " + err.Error())
 		return
 	}
@@ -587,7 +631,9 @@ func TestHelpSubprocess(t *testing.T) {
 // TestHelpViaSubprocess проверяет поведение справки сквозным запуском:
 // -h обязан показывать usage и завершаться успешно при битом пути,
 // невалидном JSON и пустом файле — ошибка конфигурации не должна мешать
-// справке. Кейс «-c -h» фиксирует документированное ограничение.
+// справке. Кейс «-c -h» проверяется юнит-тестом TestHelpAsFlagValue:
+// распознавание справки выполняется на слое разбора флагов, а не по
+// сырым токенам аргументов.
 func TestHelpViaSubprocess(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -598,7 +644,6 @@ func TestHelpViaSubprocess(t *testing.T) {
 		{"-h при несуществующем пути — справка, не ошибка", "help_bad_path", "", true},
 		{"-h при невалидном JSON — справка, не ошибка", "help_bad_json", "", true},
 		{"-h при пустом файле — справка, не ошибка", "help_empty_file", "", true},
-		{"-c -h: справка не показывается, конфиг из дефолтов", "c_h", "OK", false},
 	}
 
 	for _, tt := range tests {

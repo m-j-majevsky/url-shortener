@@ -89,7 +89,7 @@ func main() {
 	auditLogger := parentLogger.With(zap.String(component, "audit"))
 
 	if emptySigningKey {
-		mainLogger.Warn("переменная окружения SIGNING_KEY не задана, используется значение по умолчанию")
+		mainLogger.Warn("SIGNING_KEY не задан, используется значение по умолчанию")
 	}
 
 	// pprof-сервер на отдельном порту — включается только переменной окружения.
