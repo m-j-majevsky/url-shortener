@@ -157,16 +157,20 @@ func newSlowServer(t *testing.T, delay time.Duration) (*http.Server, string, cha
 func TestRunGracefulShutdownWaitsForInFlightHandlers(t *testing.T) {
 	srv, addr, entered, release := newHangingServer(t)
 
-	respCh := make(chan *http.Response, 1)
+	respCh := make(chan error, 1)
 	go func() {
 		// t.Error из горутины после завершения теста недопустим — результат
 		// передаётся через канал, проверяется в основной горутине теста.
 		resp, err := http.Get("http://" + addr + "/hang")
-		if err == nil {
-			respCh <- resp
-		} else {
-			respCh <- nil
+		if err != nil {
+			respCh <- err
+			return
 		}
+		// Тело закрывается там же, где получен ответ: анализатор bodyclose
+		// не отслеживает ответ, переданный через канал.
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		respCh <- nil
 	}()
 
 	<-entered // запрос принят, обработчик в полёте
@@ -192,11 +196,10 @@ func TestRunGracefulShutdownWaitsForInFlightHandlers(t *testing.T) {
 	}
 
 	select {
-	case resp := <-respCh:
-		if resp == nil {
-			t.Fatal("запрос завершился ошибкой, хотя обработчик доведён до конца")
+	case err := <-respCh:
+		if err != nil {
+			t.Fatalf("запрос завершился ошибкой, хотя обработчик доведён до конца: %v", err)
 		}
-		_ = resp.Body.Close()
 	default:
 		t.Fatal("ответ не получен, хотя обработчик завершился")
 	}
@@ -312,8 +315,14 @@ func TestRunGracefulShutdownEmergencyExitOnSecondSignal(t *testing.T) {
 	addr := strings.TrimSpace(strings.TrimPrefix(addrLine, "ADDR="))
 
 	// Клиент — в горутине: ответ получить не удастся, соединение оборвёт
-	// аварийный выход вспомогательного процесса.
-	go func() { _, _ = http.Get("http://" + addr + "/hang") }()
+	// аварийный выход вспомогательного процесса. Если ответ всё же успеет
+	// прийти, тело закрывается — анализатор требует закрытия на всех путях.
+	go func() {
+		resp, err := http.Get("http://" + addr + "/hang")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
 
 	waitSubprocessMarker(t, &mu, &out, "HANDLER_ENTERED")
 	// Предупреждение появляется изнутри runGracefulShutdown уже после включения
