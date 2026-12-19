@@ -125,6 +125,10 @@ func (s *LocalStorage) findUserByToken(tok string) string {
 // остаётся с полным предыдущим состоянием, либо ещё не переименован
 // и при следующем старте считается отсутствующим (старт с пустого
 // хранилища). Временные файлы при любой ошибке удаляются.
+//
+// Права целевого файла — 0600, как их выставляет os.CreateTemp
+// (umask на итоговые права не влияет): снимок содержит пользовательские
+// URL.
 func (s *LocalStorage) SaveToFile(path string) error {
 	// Блокировка нужна, чтобы не читать частично изменённые данные из data.
 	s.mu.Lock()
@@ -165,13 +169,6 @@ func (s *LocalStorage) SaveToFile(path string) error {
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("ошибка закрытия файла состояния хранилища: %w", err)
-	}
-
-	// os.CreateTemp создаёт файл с правами 0600; сохраняем прежние
-	// права записи os.WriteFile (0644), чтобы поведение не менялось.
-	if err := os.Chmod(tmpName, 0644); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("ошибка установки прав файла состояния хранилища: %w", err)
 	}
 
 	if err := os.Rename(tmpName, path); err != nil {

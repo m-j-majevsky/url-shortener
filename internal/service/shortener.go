@@ -568,9 +568,14 @@ func (s *Shortener) putInDeletionQueue(batch repository.ToMarkDeletedReqBatch) e
 	s.deletionQueueMutex.RLock()
 	defer s.deletionQueueMutex.RUnlock()
 
-	// Очередь уже закрыта (graceful shutdown истёк по таймауту,
-	// а хендлеры всё ещё в полёте): отдаем пакет в dead-letter штатным
-	// путём ошибки вместо паники «send on closed channel»
+	// Очередь уже закрыта. Штатно этот сценарий невозможен: дедлайн у
+	// graceful shutdown снят, процессор жив, пока идут хендлеры (он
+	// останавливается только закрытием очереди), а StopItemsDeletionProcessor
+	// вызывается только после возврата из server.Shutdown всех хендлеров —
+	// в момент закрытия очереди в полёте никого нет (см. main). Ветка остаётся
+	// защитной страховкой — на случай гонки или перестановки порядка
+	// остановки: пакет уходит в dead-letter штатным путём ошибки вместо
+	// паники «send on closed channel».
 	if s.deletionQueueClosed {
 		errs := make([]error, 0, len(batch))
 		for _, it := range batch {
@@ -593,15 +598,23 @@ func (s *Shortener) putInDeletionQueue(batch repository.ToMarkDeletedReqBatch) e
 
 // StartItemsDeletionProcessor запускает горутину-процессор удалений:
 // накапливает батч до DeletionBatchSize или таймаута и передаёт в хранилище.
-// Блокируется до завершения; останов — по отмене контекста.
+// Блокируется до завершения; останов — исключительно по закрытию очереди
+// (StopItemsDeletionProcessor), а не по отмене контекста: процессор должен
+// пережить сигнальный контекст, чтобы элементы, уже принятые в очередь,
+// гарантированно дошли до хранилища или dead-letter-файла. В main закрытие
+// очереди происходит после возврата server.Shutdown, когда все хендлеры
+// завершены, — ранее потерянные удаления были бы незаметны: канал ещё открыт,
+// putInDeletionQueue возвращает успех, а читателя уже нет.
 func (s *Shortener) StartItemsDeletionProcessor(ctx context.Context) {
 	batch := make(repository.ToMarkDeletedReqBatch, 0, s.config.DeletionBatchSize)
 	ticker := time.NewTicker(s.config.DeletionQueueFlushTimeout)
 	defer ticker.Stop()
 
-	// flushCtx переживает отмену сигнального ctx: отложенные удаления
-	// доводятся до хранилища даже при останове сервиса по SIGTERM,
-	// пока жив пул соединений (он закрывается позже — см. main)
+	// flushCtx переживает отмену сигнального ctx: процессор работает уже
+	// после первого сигнала (сигнальный контекст к этому моменту отменён),
+	// и без detach хранилище получало бы отменённый контекст. Отложенные
+	// удаления доводятся до хранилища, пока жив пул соединений
+	// (он закрывается позже — см. main)
 	flushCtx := context.WithoutCancel(ctx)
 
 	var storageWg sync.WaitGroup
@@ -648,10 +661,6 @@ func (s *Shortener) StartItemsDeletionProcessor(ctx context.Context) {
 			}
 		case <-ticker.C:
 			flush()
-		case <-ctx.Done():
-			flush()
-			storageWg.Wait()
-			return
 		}
 	}
 }

@@ -78,7 +78,6 @@ func defaultWant() ApplicationConfig {
 		CookieUserIDName:  "user_id_jwt",
 		EnableHTTPS:       false,
 		DeadLetterLogFile: filepath.Join(os.TempDir(), "emergency_dead_letter.log"),
-		ShutdownTimeout:   10 * time.Second,
 		CookieUserIDTTL:   24 * time.Hour,
 		SigningKey:        []byte(""),
 	}

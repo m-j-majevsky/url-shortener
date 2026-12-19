@@ -28,7 +28,6 @@ type ApplicationConfig struct {
 	SigningKey        []byte        // ключ подписания JWT
 	CookieUserIDTTL   time.Duration // время жизни cookie, имя которого хранится в CookieUserIDName
 	EnableHTTPS       bool          // включать TLS: флаг -s / переменная ENABLE_HTTPS — запускать сервер через ListenAndServeTLS
-	ShutdownTimeout   time.Duration // время на graceful shutdown
 	AuditFile         string        // путь к файлу-приёмнику аудита; пусто — аудит в файл отключён
 	AuditURL          string        // URL удалённого приёмника аудита; пусто — аудит на удалённый сервер отключён
 	DeadLetterLogFile string        // путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)
@@ -73,7 +72,7 @@ func envOr(key, fallback string) string {
 // переменная окружения SIGNING_KEY. Поддержка файла добавлена ради
 // единообразия опций; env перекрывает файл штатным приоритетом.
 // В файл не включены значения, не параметризуемые извне
-// (ShutdownTimeout, CookieUserIDTTL).
+// (CookieUserIDTTL).
 type fileConfig struct {
 	ServerAddress   *string `json:"server_address"`    // аналог флага -a / переменной SERVER_ADDRESS
 	BaseURL         *string `json:"base_url"`          // аналог флага -b / переменной BASE_URL
@@ -294,8 +293,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 		cfg.EnableHTTPS = enabled
 	}
 
-	// Значения по умолчанию, не параметризуемые извне
-	cfg.ShutdownTimeout = 10 * time.Second
+	// Значение по умолчанию, не параметризуемое извне
 	cfg.CookieUserIDTTL = 24 * time.Hour
 
 	return cfg, nil

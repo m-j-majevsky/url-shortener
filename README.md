@@ -331,7 +331,7 @@ postgres://url_shortener:SECRET@localhost:5432/url_shortener?sslmode=disable&poo
 
 | Параметр | Значение | Описание |
 |---|---|---|
-| `ShutdownTimeout` | 10 с | Таймаут graceful shutdown HTTP-сервера; запросы, не уложившиеся в таймаут, обрываются (см. ARCHITECTURE.md, «Границы graceful shutdown») |
+| `shutdownWaitWarn` | 10 с | Порог предупреждения при ожидании остановки HTTP-сервера (это не таймаут: остановка ждёт хендлеры без ограничения по времени; см. ARCHITECTURE.md, «Границы graceful shutdown») |
 | `CookieUserIDTTL` | 24 ч | Время жизни cookie с JWT |
 | `MinTokenLength` | 6 | Минимальная длина токена (base62) |
 | `MaxTokenLength` | 10 | Максимальная длина токена |
