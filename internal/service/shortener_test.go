@@ -982,11 +982,10 @@ func (s *ShortenerSuite) TestDeletionProcessor_FlushByBatchSize() {
 			return nil
 		}).Once()
 
-	ctx, cancel := context.WithCancel(s.T().Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		svc.StartItemsDeletionProcessor(ctx)
+		svc.StartItemsDeletionProcessor(s.T().Context())
 	}()
 
 	for _, it := range sent {
@@ -1001,7 +1000,9 @@ func (s *ShortenerSuite) TestDeletionProcessor_FlushByBatchSize() {
 		s.Fail("флаш по размеру батча не случился")
 	}
 
-	cancel()
+	// Останов — только закрытием очереди: отмена контекста процессор не
+	// останавливает (см. StartItemsDeletionProcessor)
+	svc.StopItemsDeletionProcessor()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -1028,11 +1029,10 @@ func (s *ShortenerSuite) TestDeletionProcessor_FlushByTimer() {
 			return nil
 		}).Once()
 
-	ctx, cancel := context.WithCancel(s.T().Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		svc.StartItemsDeletionProcessor(ctx)
+		svc.StartItemsDeletionProcessor(s.T().Context())
 	}()
 
 	s.Require().NoError(svc.MarkUserURLsDeleted(s.T().Context(), model.TokensToMarkDeleted{mailToken}, userID))
@@ -1046,7 +1046,7 @@ func (s *ShortenerSuite) TestDeletionProcessor_FlushByTimer() {
 		s.Fail("флаш по таймеру не случился")
 	}
 
-	cancel()
+	svc.StopItemsDeletionProcessor()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -1100,6 +1100,65 @@ func (s *ShortenerSuite) TestDeletionProcessor_QueueCloseFlushesBatch() {
 	m.AssertExpectations(s.T())
 }
 
+// TestDeletionProcessor_IgnoresContextCancellation закрепляет семантику
+// останова: отмена контекста не прерывает процессор — элемент, принятый
+// в очередь после отмены, доходит до хранилища. На прежнем поведении
+// (останов по ctx.Done) тест падал бы: процессор выходил при отмене
+// до чтения буфера, и элемент навсегда оставался в закрытом канале.
+func (s *ShortenerSuite) TestDeletionProcessor_IgnoresContextCancellation() {
+	// Флаш по размеру батча не сработает и по таймеру не успеет: элемент
+	// обязан доехать до хранилища через финальный флаш после закрытия очереди
+	m := s.createMockStorage()
+
+	cfg := createShortenerTestConfig(m)
+	cfg.DeletionBatchSize = 10
+	cfg.DeletionQueueFlushTimeout = time.Hour
+
+	svc, err := NewShortener(cfg)
+	s.Require().NoError(err)
+
+	flushed := make(chan repository.ToMarkDeletedReqBatch, 1)
+	m.EXPECT().MarkUserURLsDeleted(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, batch repository.ToMarkDeletedReqBatch) error {
+			flushed <- batch
+			return nil
+		}).Once()
+
+	ctx, cancel := context.WithCancel(s.T().Context())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.StartItemsDeletionProcessor(ctx)
+	}()
+
+	// Элемент уходит в очередь ДО отмены: буфер неблокирующей отправки
+	// гарантирует, что элемент уже в канале, когда вернётся вызов
+	s.Require().NoError(svc.MarkUserURLsDeleted(s.T().Context(), model.TokensToMarkDeleted{mailToken}, userID))
+
+	// Отмена сигнального контекста — имитация первого сигнала в main
+	cancel()
+
+	// Останов только закрытием очереди
+	svc.StopItemsDeletionProcessor()
+
+	select {
+	case got := <-flushed:
+		s.Require().Len(got, 1)
+		s.Equal(mailToken, got[0].Token)
+		s.Equal(userID, got[0].UserID)
+	case <-time.After(2 * time.Second):
+		s.Fail("элемент не дошёл до хранилища: отмена контекста не должна останавливать процессор")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		s.Fail("процессор удалений не завершился")
+	}
+	m.AssertExpectations(s.T())
+}
+
 func (s *ShortenerSuite) TestDeletionProcessor_DeadLetterOnError() {
 	// Ошибка хранилища при флаше: пакет уходит в dead-letter-файл
 	m := s.createMockStorage()
@@ -1116,11 +1175,10 @@ func (s *ShortenerSuite) TestDeletionProcessor_DeadLetterOnError() {
 			return errors.New("ошибка записи в БД")
 		}).Once()
 
-	ctx, cancel := context.WithCancel(s.T().Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		svc.StartItemsDeletionProcessor(ctx)
+		svc.StartItemsDeletionProcessor(s.T().Context())
 	}()
 
 	s.Require().NoError(svc.MarkUserURLsDeleted(s.T().Context(), model.TokensToMarkDeleted{mailToken}, userID))
@@ -1140,7 +1198,7 @@ func (s *ShortenerSuite) TestDeletionProcessor_DeadLetterOnError() {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	cancel()
+	svc.StopItemsDeletionProcessor()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

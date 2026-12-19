@@ -63,7 +63,7 @@ var errcheckExclude []byte
 // defaultConfig — имя файла конфигурации, используемого, если флаг
 // -config не передан и файл существует в текущем каталоге (make staticlint
 // всегда запускается из корня проекта).
-const defaultConfig = "config.json"
+const defaultConfig = "staticlint.json"
 
 // defaultErrcheckExclude устанавливает для errcheck зашитый список
 // исключений (cmd/staticlint/errcheck.exclude, go:embed). errcheck в
@@ -206,7 +206,7 @@ func applyConfig(all []*analysis.Analyzer, path string) ([]*analysis.Analyzer, e
 // Значение флага читается предсканом os.Args (configPathFromArgs), так как
 // настоящий flag.Parse происходит уже внутри multichecker.Main — после
 // того, как набор анализаторов собран и отфильтрован. Флаг не задан —
-// используется config.json из текущего каталога, если он существует (см. setup).
+// используется staticlint.json из текущего каталога, если он существует (см. setup).
 var configFlag = flag.String("config", "",
 	"путь к JSON-файлу конфигурации набора анализаторов (см. godoc)")
 

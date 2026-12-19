@@ -173,7 +173,7 @@ loadgen:
 # Сборка и прогон собственного статического анализатора (см. cmd/staticlint).
 staticlint:
 	go build -o $(STATICLINT) ./cmd/staticlint
- 	$(STATICLINT) $(STATICLINT_PKGS_0)
+	$(STATICLINT) $(STATICLINT_PKGS_0)
 	$(STATICLINT) $(STATICLINT_PKGS_1)
 	$(STATICLINT) $(STATICLINT_PKGS_2)
 	$(STATICLINT) $(STATICLINT_PKGS_3)

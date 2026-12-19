@@ -132,14 +132,10 @@ func (s *RouterTestSuite) newRealRouterServer(auditor audit.Notifier) (*httptest
 	// Процессор удалений NewShortener не запускает — это делает main.
 	// В тестах запускаем явно: при DeletionBatchSize = 1 флаш происходит
 	// сразу после попадания элемента в очередь. По завершении теста
-	// отменяем контекст и закрываем очередь: процессор доводит накопленный
-	// батч до хранилища и завершается (оба останова безопасны).
-	procCtx, cancelProc := context.WithCancel(context.Background())
-	go svc.StartItemsDeletionProcessor(procCtx)
-	s.T().Cleanup(func() {
-		cancelProc()
-		svc.StopItemsDeletionProcessor()
-	})
+	// закрываем очередь — единственный останов процессора (отмена контекста
+	// его не прерывает): накопленное доводится до хранилища.
+	go svc.StartItemsDeletionProcessor(context.Background())
+	s.T().Cleanup(svc.StopItemsDeletionProcessor)
 	return ts, svc
 }
 
