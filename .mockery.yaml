@@ -26,6 +26,7 @@ packages:
       Pinger:
       UserRegistrator:
       Shortener:
+      StatsProvider:
     config:
       dir: "{{.InterfaceDir}}/mocks"
       filename: "mock_{{.InterfaceName}}.go"

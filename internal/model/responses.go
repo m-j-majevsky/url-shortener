@@ -33,4 +33,12 @@ type (
 
 	// UserURLsRes — тело ответа на GET /api/user/urls.
 	UserURLsRes []UserURLsResItem
+
+	// StatsRes — тело ответа на GET /api/internal/stats: число активных
+	// (не помеченных удалёнными) сокращённых URL и число пользователей
+	// в сервисе.
+	StatsRes struct {
+		URLs  int `json:"urls"`
+		Users int `json:"users"`
+	}
 )

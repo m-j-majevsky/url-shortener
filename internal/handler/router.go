@@ -1,7 +1,9 @@
 // Package handler содержит HTTP-обработчики сервиса и сборку маршрутов:
 // сокращение ссылок по одной и батчем, редирект, список и удаление
-// ссылок пользователя, проверку доступности БД; поверх маршрутов —
-// middleware cookie-аутентификации и сжатия gzip.
+// ссылок пользователя, проверку доступности БД, статистику сервиса
+// (внутренний API с ограничением по доверенной подсети); поверх
+// маршрутов — middleware cookie-аутентификации, доверенной подсети
+// и сжатия gzip.
 package handler
 
 import (
@@ -11,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -91,6 +94,12 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// StatsProvider — суммарная статистика сервиса: число активных сокращённых
+// URL (мягко удалённые не считаются) и число пользователей.
+type StatsProvider interface {
+	Stats(ctx context.Context) (model.StatsRes, error)
+}
+
 // Shortener — составной интерфейс сервисного слоя, используемый хендлером.
 type Shortener interface {
 	ShortURLCreator
@@ -101,6 +110,7 @@ type Shortener interface {
 	UndeleteFinalizer
 	UserRegistrator
 	Pinger
+	StatsProvider
 }
 
 // UserRegistrator — проверка существования и анонимная регистрация пользователя.
@@ -133,17 +143,22 @@ type RouterParams struct {
 	Logger     *zap.Logger
 	BaseURL    string
 	UserCookie UserCookieParams
-	Auditor    audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён.
+	// TrustedSubnet — доверенная подсеть внутреннего API (/api/internal/stats).
+	// nil (значение по умолчанию) означает, что доступ к внутреннему API
+	// закрыт для любого запроса.
+	TrustedSubnet *net.IPNet
+	Auditor       audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён.
 }
 
 // NewRouterParams формирует RouterParams из конфигурации, сервиса, аудитора и логгера.
 func NewRouterParams(cfg config.ApplicationConfig, svc Shortener, auditor audit.Notifier, log *zap.Logger) RouterParams {
 	return RouterParams{
-		Service:    svc,
-		Logger:     log,
-		BaseURL:    cfg.TargetBaseURL,
-		UserCookie: NewUserCookieParams(cfg),
-		Auditor:    auditor,
+		Service:       svc,
+		Logger:        log,
+		BaseURL:       cfg.TargetBaseURL,
+		UserCookie:    NewUserCookieParams(cfg),
+		TrustedSubnet: cfg.TrustedSubnetNet,
+		Auditor:       auditor,
 	}
 }
 
@@ -226,6 +241,18 @@ func NewRouter(params RouterParams) *Router {
 			r.Post("/shorten", mux.shortenLongURLForJSON)
 			r.Post("/shorten/batch", mux.shortenBatch)
 		})
+	})
+
+	// Внутренний API: доступ ограничен доверенной подсетью (заголовок X-Real-IP);
+	// незаданная подсеть закрывает эндпоинт для любого запроса (fail-closed).
+	// Cookie-аутентификация здесь не применяется: эндпоинт защищён подсетью,
+	// а не пользовательским идентификатором.
+	cr.Route("/api/internal", func(r chi.Router) {
+		r.Use(TrustedSubnetMiddleware(mux.log, params.TrustedSubnet))
+		r.Use(func(next http.Handler) http.Handler {
+			return responseContentTypeMiddleware(next, AppJSON)
+		})
+		r.Get("/stats", mux.stats)
 	})
 
 	cr.Get("/{token}", mux.resolveShortURL)
@@ -650,4 +677,34 @@ func (rt *Router) validateTokensToBeDeleted(batch model.TokensToMarkDeleted) err
 		}
 	}
 	return nil
+}
+
+// stats обрабатывает GET /api/internal/stats: суммарная статистика
+// сервиса — число активных сокращённых URL (мягко удалённые не
+// считаются) и число пользователей. Доступ ограничен доверенной
+// подсетью (TrustedSubnetMiddleware).
+func (rt *Router) stats(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), procTimeout)
+	defer cancel()
+
+	res, err := rt.service.Stats(ctx)
+	if err != nil {
+		rt.log.Debug("ошибка получения статистики", zap.Error(err))
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	// Сначала сериализуем ответ в буфер: если кодирование не удалось,
+	// ещё можно честно ответить 500, не отправив заголовок с кодом 200.
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(res); err != nil {
+		rt.log.Debug("ошибка кодирования ответа", zap.Error(err))
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	if _, err := buf.WriteTo(w); err != nil {
+		rt.log.Debug("ошибка записи тела ответа", zap.Error(err))
+	}
 }

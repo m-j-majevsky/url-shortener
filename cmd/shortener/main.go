@@ -229,6 +229,15 @@ func main() {
 		defer saveStateDeferred(mainLogger, localStorage, cfg.FileStoragePath)
 	}
 
+	// Доверенная подсеть внутреннего API:
+	// при старте фиксируем её состояние в логе.
+	if cfg.TrustedSubnetNet != nil {
+		mainLogger.Info("доверенная подсеть внутреннего API задана",
+			zap.String("trusted_subnet", cfg.TrustedSubnet))
+	} else {
+		mainLogger.Info("доверенная подсеть не задана — эндпоинт /api/internal/stats закрыт для всех запросов")
+	}
+
 	svc, router, err := makeServiceAndRouter(handlerLogger, svcConfig, cfg, auditor)
 	if err != nil {
 		mainLogger.Fatal(err.Error(), zap.String("event", "initializing service"))

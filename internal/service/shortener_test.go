@@ -727,6 +727,66 @@ func (s *ShortenerSuite) TestPing() {
 	m.AssertExpectations(s.T())
 }
 
+// Stats
+
+func (s *ShortenerSuite) TestStats_Local_ActiveOnly() {
+	// Контекст:
+	// (userID) и (yandexToken -> yandexURL) уже лежат в хранилище;
+	// других данных в нём нет
+	s.createShortenerInstance(s.storage)
+
+	ctx := s.T().Context()
+
+	res, err := s.svc.Stats(ctx)
+	s.Require().NoError(err)
+	s.Equal(model.StatsRes{URLs: 1, Users: 1}, res)
+
+	// Второй пользователь учитывается в users и не влияет на urls
+	_, err = s.storage.CreateUser(ctx)
+	s.Require().NoError(err)
+
+	res, err = s.svc.Stats(ctx)
+	s.Require().NoError(err)
+	s.Equal(model.StatsRes{URLs: 1, Users: 2}, res)
+
+	// Мягкое удаление выводит URL из статистики,
+	// но не уменьшает число пользователей
+	batch := repository.ToMarkDeletedReqBatch{{Token: yandexToken, UserID: userID}}
+	s.Require().NoError(s.storage.MarkUserURLsDeleted(ctx, batch))
+
+	res, err = s.svc.Stats(ctx)
+	s.Require().NoError(err)
+	s.Equal(model.StatsRes{URLs: 0, Users: 2}, res)
+}
+
+func (s *ShortenerSuite) TestStats_Mock_Success() {
+	m := s.createMockStorage()
+	s.createShortenerInstance(m)
+
+	m.EXPECT().Stats(mock.Anything).Return(42, 7, nil).Once()
+
+	res, err := s.svc.Stats(s.T().Context())
+	s.Require().NoError(err)
+	s.Equal(model.StatsRes{URLs: 42, Users: 7}, res)
+
+	m.AssertExpectations(s.T())
+}
+
+func (s *ShortenerSuite) TestStats_Mock_WrapsError() {
+	m := s.createMockStorage()
+	s.createShortenerInstance(m)
+
+	origErr := errors.New("БД недоступна")
+	m.EXPECT().Stats(mock.Anything).Return(0, 0, origErr).Once()
+
+	_, err := s.svc.Stats(s.T().Context())
+	s.Error(err)
+	s.Contains(err.Error(), "ошибка хранилища")
+	s.ErrorIs(err, origErr)
+
+	m.AssertExpectations(s.T())
+}
+
 // CheckUserExists / CreateUser
 
 func (s *ShortenerSuite) TestUsers_Lifecycle() {
