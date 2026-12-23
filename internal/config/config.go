@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +29,8 @@ type ApplicationConfig struct {
 	SigningKey        []byte        // ключ подписания JWT
 	CookieUserIDTTL   time.Duration // время жизни cookie, имя которого хранится в CookieUserIDName
 	EnableHTTPS       bool          // включать TLS: флаг -s / переменная ENABLE_HTTPS — запускать сервер через ListenAndServeTLS
+	TrustedSubnet     string        // CIDR доверенной подсети: флаг -t / переменная TRUSTED_SUBNET; пусто — подсеть не задана
+	TrustedSubnetNet  *net.IPNet    // подсеть из TrustedSubnet, разобранная на слое чтения; nil — подсеть не задана
 	AuditFile         string        // путь к файлу-приёмнику аудита; пусто — аудит в файл отключён
 	AuditURL          string        // URL удалённого приёмника аудита; пусто — аудит на удалённый сервер отключён
 	DeadLetterLogFile string        // путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)
@@ -39,8 +42,9 @@ type ApplicationConfig struct {
 //
 // Конфигурация разделена на два слоя:
 //   - readApplicationConfig — слой чтения: считывает значения из файла
-//     конфигурации, флагов и env, не валидируя их содержимое (единственное
-//     исключение — параметр ENABLE_HTTPS, требующий интерпретации как bool);
+//     конфигурации, флагов и env, не валидируя их содержимое (исключения —
+//     параметры, требующие интерпретации на слое чтения: ENABLE_HTTPS как
+//     bool и TRUSTED_SUBNET как CIDR);
 //   - validateApplicationConfig — слой валидации: проверяет, что обязательные
 //     параметры непусты, и возвращает итоговую структуру или ошибку.
 //
@@ -81,6 +85,7 @@ type fileConfig struct {
 	DatabaseDSN     *string `json:"database_dsn"`      // аналог флага -d / переменной DATABASE_DSN
 	CookieUserID    *string `json:"cookie_user_id"`    // аналог флага -u / переменной COOKIE_USER_ID
 	EnableHTTPS     *bool   `json:"enable_https"`      // аналог флага -s / переменной ENABLE_HTTPS
+	TrustedSubnet   *string `json:"trusted_subnet"`    // аналог флага -t / переменной TRUSTED_SUBNET
 	AuditFile       *string `json:"audit_file"`        // аналог флага -audit-file / переменной AUDIT_FILE
 	AuditURL        *string `json:"audit_url"`         // аналог флага -audit-url / переменной AUDIT_URL
 	DeadLetterFile  *string `json:"dead_letter_file"`  // аналог флага -dead-letter-file / переменной DEAD_LETTER_FILE
@@ -162,6 +167,7 @@ func registerFlags(fs *flag.FlagSet, cfg, def *ApplicationConfig) {
 	fs.StringVar(&cfg.FileStoragePath, "f", def.FileStoragePath, "путь к файлу сохранённого состояния хранилища")
 	fs.StringVar(&cfg.CookieUserIDName, "u", def.CookieUserIDName, "имя куки с идентификатором пользователя")
 	fs.BoolVar(&cfg.EnableHTTPS, "s", def.EnableHTTPS, "запускать сервер с поддержкой HTTPS (TLS)")
+	fs.StringVar(&cfg.TrustedSubnet, "t", def.TrustedSubnet, "CIDR доверенной подсети; пусто — /api/internal/stats закрыт для всех")
 	fs.StringVar(&cfg.AuditFile, "audit-file", def.AuditFile, "путь к файловому приёмнику аудита; пустое значение отключает файловый аудит")
 	fs.StringVar(&cfg.AuditURL, "audit-url", def.AuditURL, "URL удалённого приёмника аудита; пустое значение отключает удалённый аудит")
 	fs.StringVar(&cfg.DeadLetterLogFile, "dead-letter-file", def.DeadLetterLogFile, "путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)")
@@ -254,6 +260,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 		AuditFile:         orString(fc.AuditFile, ""),
 		AuditURL:          orString(fc.AuditURL, ""),
 		EnableHTTPS:       orBool(fc.EnableHTTPS, false),
+		TrustedSubnet:     orString(fc.TrustedSubnet, ""),
 	}
 
 	// Шаг 2: основной парсинг флагов. ExitOnError сохраняет прежнее поведение
@@ -276,6 +283,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	cfg.AuditFile = envOr("AUDIT_FILE", cfg.AuditFile)
 	cfg.AuditURL = envOr("AUDIT_URL", cfg.AuditURL)
 	cfg.DeadLetterLogFile = envOr("DEAD_LETTER_FILE", cfg.DeadLetterLogFile)
+	cfg.TrustedSubnet = envOr("TRUSTED_SUBNET", cfg.TrustedSubnet)
 
 	// Ключ подписи JWT: env перекрывает файл, флагом не параметризуется.
 	// Валидация требует непустого значения; хардкод по умолчанию
@@ -291,6 +299,19 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 			return cfg, fmt.Errorf("некорректное значение ENABLE_HTTPS %q: %w", envHTTPS, err)
 		}
 		cfg.EnableHTTPS = enabled
+	}
+
+	// TRUSTED_SUBNET — параметр, требующий интерпретации на слое чтения
+	// (net.ParseCIDR). Пустое значение допустимо и означает «подсеть не
+	// задана»: TrustedSubnetNet остаётся nil, и эндпоинт /api/internal/stats
+	// закрыт для всех. Невалидный CIDR — ошибка запуска независимо от
+	// источника значения: разбор строки единый.
+	if cfg.TrustedSubnet != "" {
+		_, ipNet, err := net.ParseCIDR(cfg.TrustedSubnet)
+		if err != nil {
+			return cfg, fmt.Errorf("некорректное значение доверенной подсети %q: %w", cfg.TrustedSubnet, err)
+		}
+		cfg.TrustedSubnetNet = ipNet
 	}
 
 	// Значение по умолчанию, не параметризуемое извне

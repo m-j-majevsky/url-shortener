@@ -2,7 +2,9 @@ package config
 
 // Тесты слоя конфигурации: четырёхслойный приоритет источников (дефолты <
 // файл конфигурации < флаги < переменные окружения), определение пути к
-// файлу (-c / -config / CONFIG), строгий разбор файла и поведение справки -h.
+// файлу (-c / -config / CONFIG), строгий разбор файла, доверенную подсеть
+// (TRUSTED_SUBNET: приоритеты источников, разбор CIDR, fail-closed при
+// пустом значении) и поведение справки -h.
 //
 // readApplicationConfig создаёт собственные flag.FlagSet и принимает
 // аргументы параметром, поэтому подменять flag.CommandLine и os.Args
@@ -18,6 +20,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +50,7 @@ var configEnvKeys = []string{
 	"AUDIT_URL",
 	"DEAD_LETTER_FILE",
 	"SIGNING_KEY",
+	"TRUSTED_SUBNET",
 }
 
 // neutralizeEnv очищает все переменные окружения, читаемые слоем конфигурации.
@@ -420,6 +424,111 @@ func TestEnableHTTPSEnvInvalid(t *testing.T) {
 	assert.Contains(t, err.Error(), "некорректное значение ENABLE_HTTPS")
 }
 
+// TestTrustedSubnetSources — таблица приоритетов для доверенной подсети:
+// файл проигрывает флагу, флаг — переменной окружения. Пустое значение —
+// легальный исход «подсеть не задана»: TrustedSubnetNet остаётся nil,
+// доступ к /api/internal/stats закрыт для всех. Для непустых значений
+// проверяется разобранная подсеть, включая IPv6.
+func TestTrustedSubnetSources(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileJSON string
+		args     []string
+		env      map[string]string
+		want     string // ожидаемая строка TrustedSubnet; пусто — подсеть не задана
+	}{
+		{
+			name: "не задан — дефолт",
+		},
+		{
+			name:     "файл",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			want:     "10.0.0.0/8"},
+		{
+			name:     "флаг перекрывает файл",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			args:     []string{"-t", "192.168.0.0/16"},
+			want:     "192.168.0.0/16",
+		},
+		{
+			name:     "env перекрывает файл и флаг",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			args:     []string{"-t", "192.168.0.0/16"},
+			env:      map[string]string{"TRUSTED_SUBNET": "2001:db8::/32"},
+			want:     "2001:db8::/32",
+		},
+		{
+			name:     "пустая env не затирает значение файла",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			env:      map[string]string{"TRUSTED_SUBNET": ""},
+			want:     "10.0.0.0/8",
+		},
+		{
+			name:     "явно пустое значение в файле — подсеть не задана",
+			fileJSON: `{"trusted_subnet": ""}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			neutralizeEnv(t)
+
+			var args []string
+			if tt.fileJSON != "" {
+				path := writeConfigFile(t, tt.fileJSON)
+				args = append(args, "-c", path)
+			}
+			args = append(args, tt.args...)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			cfg, err := readApplicationConfig(args)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.TrustedSubnet)
+			if tt.want == "" {
+				assert.Nil(t, cfg.TrustedSubnetNet)
+				return
+			}
+			require.NotNil(t, cfg.TrustedSubnetNet)
+			_, wantNet, err := net.ParseCIDR(tt.want)
+			require.NoError(t, err)
+			assert.Equal(t, wantNet.String(), cfg.TrustedSubnetNet.String())
+		})
+	}
+}
+
+// TestTrustedSubnetInvalid — невалидный CIDR даёт ошибку запуска со слоя
+// чтения независимо от источника значения (env, флаг, файл): разбор строки
+// единый, слой валидации конфигурации не менялся.
+func TestTrustedSubnetInvalid(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		neutralizeEnv(t)
+		t.Setenv("TRUSTED_SUBNET", "192.168.1.0/33")
+
+		_, err := readApplicationConfig(nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенной подсети")
+	})
+
+	t.Run("флаг", func(t *testing.T) {
+		neutralizeEnv(t)
+
+		_, err := readApplicationConfig([]string{"-t", "not-a-cidr"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенной подсети")
+	})
+
+	t.Run("файл", func(t *testing.T) {
+		neutralizeEnv(t)
+		path := writeConfigFile(t, `{"trusted_subnet": "192.168.1.0/33"}`)
+
+		_, err := readApplicationConfig([]string{"-c", path})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенной подсети")
+	})
+}
+
 // TestHelpAsFlagValue закрепляет семантику детекции справки: -h,
 // поглощённый value-флагом (-c / -config), справкой не считается, и файл
 // конфигурации читается на общих основаниях — битый путь или невалидный
@@ -529,6 +638,7 @@ func TestLoadApplicationConfig(t *testing.T) {
 		neutralizeEnv(t)
 		t.Setenv("SIGNING_KEY", "test-signing-key")
 		t.Setenv("LOG_LEVEL", "warn")
+		t.Setenv("TRUSTED_SUBNET", "10.0.0.0/8")
 		path := writeConfigFile(t, `{"server_address": ":9100", "base_url": "http://file.example"}`)
 
 		oldArgs := os.Args
@@ -538,11 +648,18 @@ func TestLoadApplicationConfig(t *testing.T) {
 		cfg, err := LoadApplicationConfig()
 		require.NoError(t, err)
 
+		// Разобранная подсеть входит в ожидание как значение: слой чтения
+		// обязан не только сохранить строку, но и заполнить TrustedSubnetNet.
+		_, wantNet, err := net.ParseCIDR("10.0.0.0/8")
+		require.NoError(t, err)
+
 		want := wantCfg(func(w *ApplicationConfig) {
 			w.LogLevel = "warn"          // env сильнее файла
 			w.ServerRunAddress = ":9100" // из файла
 			w.TargetBaseURL = "http://file.example"
 			w.SigningKey = []byte("test-signing-key")
+			w.TrustedSubnet = "10.0.0.0/8"
+			w.TrustedSubnetNet = wantNet
 		})
 		assert.Equal(t, want, cfg)
 	})

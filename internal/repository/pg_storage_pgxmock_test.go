@@ -780,3 +780,34 @@ func TestPgStorage_MarkUserURLsDeleted(t *testing.T) {
 
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
+
+// Stats
+
+func TestPgStorage_Stats_Success(t *testing.T) {
+	repo, mock := newMockPgStorage(t)
+	defer func() { _ = mock.Close(t.Context()) }()
+
+	mock.ExpectQuery(`SELECT \(SELECT count\(\*\) FROM shorten_urls WHERE is_deleted <>\s*TRUE\),\s*\(SELECT count\(\*\) FROM users\)`).
+		WillReturnRows(mock.NewRows([]string{"urls", "users"}).AddRow(42, 7))
+
+	urls, users, err := repo.Stats(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 42, urls)
+	assert.Equal(t, 7, users)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPgStorage_Stats_DB_Error(t *testing.T) {
+	repo, mock := newMockPgStorage(t)
+	defer func() { _ = mock.Close(t.Context()) }()
+
+	mock.ExpectQuery(`SELECT \(SELECT count\(\*\) FROM shorten_urls WHERE is_deleted <>\s*TRUE\),\s*\(SELECT count\(\*\) FROM users\)`).
+		WillReturnError(errors.New("database error"))
+
+	urls, users, err := repo.Stats(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ошибка запроса статистики")
+	assert.Equal(t, 0, urls)
+	assert.Equal(t, 0, users)
+	assert.NoError(t, mock.ExpectationsWereMet())
+}

@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -295,6 +296,54 @@ func CookieMiddleware(log *zap.Logger, users UserRegistrator, params UserCookieP
 
 			ctx := context.WithValue(r.Context(), userIDKey, userID)
 			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// Ограничение доступа к внутреннему API
+
+// realIPHeader — HTTP-заголовок с IP-адресом клиента; устанавливается
+// доверенным обратным прокси перед сервисом.
+const realIPHeader = "X-Real-IP"
+
+// TrustedSubnetMiddleware возвращает middleware ограничения доступа к
+// внутренним эндпоинтам клиентами из доверенной подсети subnet.
+//
+// IP клиента берётся из заголовка X-Real-IP. Заголовку можно доверять,
+// потому что по архитектуре сервиса запросы проходят через доверенный
+// обратный прокси, который перезаписывает его безусловно; иных источников
+// IP middleware сознательно не рассматривает.
+//
+// Правило fail-closed: при subnet == nil (подсеть не задана),
+// отсутствующем или не разбирающемся как IP заголовке, а также при адресе
+// вне подсети запрос получает 403 Forbidden. Проверка принадлежности —
+// net.IPNet.Contains: работает и для IPv4, и для IPv6 адресов и подсетей.
+//
+// Каждый отказ фиксируется записью уровня Debug с причиной и значением
+// заголовка X-Real-IP.
+func TrustedSubnetMiddleware(log *zap.Logger, subnet *net.IPNet) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := net.ParseIP(r.Header.Get(realIPHeader))
+			if subnet == nil || ip == nil || !subnet.Contains(ip) {
+				var reason string
+				switch {
+				case subnet == nil:
+					reason = "доверенная подсеть не задана"
+				case ip == nil:
+					reason = "заголовок отсутствует или не является IP-адресом"
+				default:
+					reason = "адрес вне доверенной подсети"
+				}
+				log.Debug("доступ к внутреннему API запрещён",
+					zap.String("real_ip", r.Header.Get(realIPHeader)),
+					zap.String("reason", reason),
+				)
+				http.Error(w, "доступ запрещён", http.StatusForbidden)
+				return
+			}
+
+			next.ServeHTTP(w, r)
 		})
 	}
 }
