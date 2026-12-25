@@ -1,6 +1,7 @@
 // Package main собирает конфигурацию сервиса, выбирает хранилище,
-// прогоняет миграции и запускает HTTP-сервер с логгером, аудитом
-// и маршрутизацией. Остановка — по сигналам завершения: приём новых
+// прогоняет миграции и запускает HTTP- и gRPC-серверы (оба над одним
+// экземпляром сервиса) с логгером, аудитом и маршрутизацией.
+// Остановка — по сигналам завершения: приём новых
 // запросов прекращается немедленно, все принятые дожидаются до конца
 // без ограничения по времени, затем сохраняется состояние и закрываются
 // ресурсы. Повторный сигнал на любом шаге остановки — аварийный выход
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // pprof-эндпоинты для профилирования (включается PPROF_ADDR)
 	"os"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/m-j-majevsky/url-shortener/internal/audit"
 	"github.com/m-j-majevsky/url-shortener/internal/config"
+	grpcapi "github.com/m-j-majevsky/url-shortener/internal/grpc"
 	"github.com/m-j-majevsky/url-shortener/internal/handler"
 	"github.com/m-j-majevsky/url-shortener/internal/logger"
 	"github.com/m-j-majevsky/url-shortener/internal/repository"
@@ -34,6 +37,9 @@ import (
 	"github.com/m-j-majevsky/url-shortener/migrations"
 
 	"go.uber.org/zap"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // buildVersion, buildDate и buildCommit — сборочная информация бинарника.
@@ -94,6 +100,7 @@ func main() {
 	mainLogger := parentLogger.With(zap.String(component, "main"))
 	serverLogger := parentLogger.With(zap.String(component, "server"))
 	handlerLogger := parentLogger.With(zap.String(component, "handler"))
+	grpcLogger := parentLogger.With(zap.String(component, "grpc"))
 	serviceLogger := parentLogger.With(zap.String(component, "service"))
 	auditLogger := parentLogger.With(zap.String(component, "audit"))
 
@@ -238,7 +245,37 @@ func main() {
 		mainLogger.Info("доверенная подсеть не задана — эндпоинт /api/internal/stats закрыт для всех запросов")
 	}
 
-	svc, router, err := makeServiceAndRouter(handlerLogger, svcConfig, cfg, auditor)
+	// TLS-конфигурации собираются только при включённом HTTPS: флаг -s /
+	// ENABLE_HTTPS. Ошибка сборки (адрес без порта, сбой генерации ключа)
+	// фатальна — без валидного сертификата сервер в TLS-режиме запускать нельзя.
+	// Сертификаты генерируются отдельно для HTTP и для gRPC: порт в сертификат
+	// не входит, но SAN-наборы у двух адресов могут отличаться.
+	var tlsConfig, grpcTLSConfig *tls.Config
+	if cfg.EnableHTTPS {
+		var err error
+		tlsConfig, err = buildTLSConfig(cfg.ServerRunAddress, mainLogger)
+		if err != nil {
+			mainLogger.Fatal("не удалось собрать TLS-конфигурацию",
+				zap.String("event", "building TLS config"),
+				zap.Error(err))
+		}
+		grpcTLSConfig, err = buildTLSConfig(cfg.GRPCAddress, mainLogger)
+		if err != nil {
+			mainLogger.Fatal("не удалось собрать TLS-конфигурацию gRPC-сервера",
+				zap.String("event", "building TLS config"),
+				zap.Error(err))
+		}
+	}
+
+	// gRPC-опции: TLS-транспорт при включённом HTTPS. credentials.NewTLS
+	// клонирует конфигурацию и гарантирует ALPN "h2" в NextProtos —
+	// обязательное условие работы gRPC (поверх HTTP/2).
+	var grpcOpts []grpc.ServerOption
+	if grpcTLSConfig != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(grpcTLSConfig)))
+	}
+
+	svc, router, grpcServer, err := makeServiceAndServers(handlerLogger, grpcLogger, svcConfig, cfg, auditor, grpcOpts...)
 	if err != nil {
 		mainLogger.Fatal(err.Error(), zap.String("event", "initializing service"))
 	}
@@ -251,20 +288,6 @@ func main() {
 		defer backgroundWg.Done()
 		svc.StartItemsDeletionProcessor(ctx)
 	}()
-
-	// TLS-конфигурация собирается только при включённом HTTPS: флаг -s /
-	// ENABLE_HTTPS. Ошибка сборки (адрес без порта, сбой генерации ключа)
-	// фатальна — без валидного сертификата сервер в TLS-режиме запускать нельзя.
-	var tlsConfig *tls.Config
-	if cfg.EnableHTTPS {
-		var err error
-		tlsConfig, err = buildTLSConfig(cfg.ServerRunAddress, mainLogger)
-		if err != nil {
-			mainLogger.Fatal("не удалось собрать TLS-конфигурацию",
-				zap.String("event", "building TLS config"),
-				zap.Error(err))
-		}
-	}
 
 	// Создаем сервер явно, поскольку ссылку на него придется использовать для shutdown'а по сигналу от ОС
 	server := &http.Server{
@@ -281,30 +304,52 @@ func main() {
 	}
 	server.ErrorLog = serverErrorLog
 
-	// Сам сервер запускаем фоном; ошибка запуска (например, занятый порт) отправляется
-	// в канал, из которого её читает main, — иначе ошибка терялась бы в горутине:
-	// сервис оставался бы живым, но не отвечающим на запросы.
+	// Лиснер gRPC создаётся до старта сервера.
+	grpcListener, err := net.Listen("tcp", cfg.GRPCAddress)
+	if err != nil {
+		mainLogger.Fatal(err.Error(), zap.String("event", "creating gRPC listener"))
+	}
+
+	// Оба сервера запускаем фоном; ошибка запуска (например, занятый порт)
+	// отправляется в общий канал сбоев, из которого её читает main, — иначе
+	// ошибка терялась бы в горутине: сервис оставался бы живым, но не
+	// отвечающим на запросы.
 	serverLogger.Info("сервис запущен", zap.String("address", server.Addr),
 		zap.String("event", "starting server"),
 		zap.Bool("https", cfg.EnableHTTPS))
-	errCh := make(chan error, 1)
+	grpcLogger.Info("gRPC-сервер запущен", zap.String("address", grpcListener.Addr().String()),
+		zap.String("event", "starting gRPC server"),
+		zap.Bool("https", cfg.EnableHTTPS))
+	errCh := make(chan serverFailure, 2)
 	go func() {
+		var err error
 		if server.TLSConfig != nil {
-			errCh <- server.ListenAndServeTLS("", "")
+			err = server.ListenAndServeTLS("", "")
 		} else {
-			errCh <- server.ListenAndServe()
+			err = server.ListenAndServe()
+		}
+		// HTTP-горутина отправляет всегда: ListenAndServe после Shutdown
+		// возвращает ErrServerClosed, буфер канала не даёт горутине зависнуть
+		// до конца процесса. Select ниже к этому моменту уже разрешён.
+		errCh <- serverFailure{source: "starting HTTP server", err: err}
+	}()
+	go func() {
+		// После GracefulStop метод Serve возвращает nil — это не сбой,
+		// поэтому отправляем только реальную ошибку.
+		if err := grpcServer.Serve(grpcListener); err != nil {
+			errCh <- serverFailure{source: "starting gRPC server", err: err}
 		}
 	}()
 
-	// Блокируем main, пока не придёт сигнал или ошибка запуска сервера
+	// Блокируем main, пока не придёт сигнал или ошибка запуска одного из серверов
 	select {
 	case <-ctx.Done():
 		// Обычный путь: сигнал завершения — переходим к graceful shutdown
-	case err := <-errCh:
+	case sf := <-errCh:
 		// ErrServerClosed сюда дойти не может: Shutdown ещё не вызывался.
 		// log.Fatal завершает процесс немедленно, минуя defers; это допустимо:
 		// сервер не начал работу, состояние не изменялось, сохранять нечего.
-		serverLogger.Fatal(err.Error(), zap.String("event", "starting HTTP server"))
+		serverLogger.Fatal(sf.err.Error(), zap.String("event", sf.source))
 	}
 
 	// Инициируем graceful shutdown: прекращаем приём новых запросов и ждём
@@ -324,7 +369,21 @@ func main() {
 	// заканчивается сохранение состояния.
 	startEmergencyExit(mainLogger, event)
 
-	runGracefulShutdown(server, serverLogger, shutdownWaitWarn, event)
+	// Останавливаем оба сервера параллельно: HTTP и gRPC независимы, ожидание
+	// по очереди только удлинило бы остановку. Оба дожидаются завершения всех
+	// принятых запросов/RPC без дедлайна (см. комментарии runGracefulShutdown
+	// и stopGRPCServer).
+	var serversStopped sync.WaitGroup
+	serversStopped.Add(2)
+	go func() {
+		defer serversStopped.Done()
+		runGracefulShutdown(server, serverLogger, shutdownWaitWarn, event)
+	}()
+	go func() {
+		defer serversStopped.Done()
+		stopGRPCServer(grpcServer, grpcLogger, shutdownWaitWarn, event)
+	}()
+	serversStopped.Wait()
 
 	// Закрываем канал для мягкой остановки глобального процесса канализации и обработки
 	// запросов на удаление записей (DELETE /api/user/urls)
@@ -356,6 +415,13 @@ func main() {
 	}
 
 	mainLogger.Info("сервис остановлен", zap.String("event", "shutdown complete"))
+}
+
+// serverFailure — сбой одного из транспортных серверов, доставляется в общий
+// канал: main атрибутирует источник в логе и завершает процесс.
+type serverFailure struct {
+	source string
+	err    error
 }
 
 // runGracefulShutdown инициирует мягкую остановку HTTP-сервера и дожидается
@@ -396,6 +462,37 @@ func runGracefulShutdown(server *http.Server, logger *zap.Logger, warnAfter time
 	} else {
 		logger.Info("HTTP-сервер остановлен корректно", event)
 	}
+}
+
+// stopGRPCServer инициирует мягкую остановку gRPC-сервера и дожидается её
+// завершения (зеркально runGracefulShutdown; выполняется параллельно с ним).
+//
+// GracefulStop прекращает приём новых вызовов и ждёт завершения всех уже
+// принятых. Дедлайн сознательно не ставится — по тем же причинам, что и у
+// HTTP-версии: прерывание по таймауту не завершает обработчики, а поздняя
+// запись могла бы не попасть в снимок состояния. Ожидание длится ровно
+// столько, сколько нужно последнему активному вызову; при затягивании
+// логируется предупреждение — это не таймаут.
+//
+// После GracefulStop метод Serve возвращает nil — это не сбой, и в общий канал
+// сбоев не отправляется (см. горутину запуска gRPC-сервера).
+func stopGRPCServer(server *grpc.Server, logger *zap.Logger, warnAfter time.Duration, event zap.Field) {
+	// Предупреждение о затянувшемся ожидании: таймер не прерывает остановку.
+	// waitDone закрывается сразу после возврата GracefulStop, чтобы горутина
+	// не оставалась жить до конца процесса.
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-time.After(warnAfter):
+			logger.Warn("ожидание завершения активных RPC-вызовов затянулось, остановка продолжается",
+				zap.Duration("warn_after", warnAfter), event)
+		case <-waitDone:
+		}
+	}()
+
+	server.GracefulStop()
+	close(waitDone)
+	logger.Info("gRPC-сервер остановлен корректно", event)
 }
 
 // startEmergencyExit включает аварийный выход по повторному сигналу
@@ -554,17 +651,27 @@ func releaseFileLock(log *zap.Logger, f *os.File) {
 	}
 }
 
-func makeServiceAndRouter(log *zap.Logger, svcConfig service.ShortenerConfig, cfg config.ApplicationConfig, auditor audit.Notifier) (*service.Shortener, http.Handler, error) {
+// makeServiceAndServers создаёт единственный экземпляр сервиса и оба его
+// транспортных фасада: HTTP-роутер и gRPC-сервер. Оба работают над одним
+// сервисом — одно хранилище, один аудит, общие правила обработки.
+func makeServiceAndServers(handlerLog, grpcLog *zap.Logger, svcConfig service.ShortenerConfig, cfg config.ApplicationConfig, auditor audit.Notifier, grpcOpts ...grpc.ServerOption) (*service.Shortener, http.Handler, *grpc.Server, error) {
 	svc, err := service.NewShortener(svcConfig)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Роутер принимает сервис через композитный интерфейс handler.Shortener,
 	// включающий все мелкие интерфейсы.
-	rt := handler.NewRouter(handler.NewRouterParams(cfg, svc, auditor, log))
+	rt := handler.NewRouter(handler.NewRouterParams(cfg, svc, auditor, handlerLog))
 
-	return svc, rt, nil
+	// gRPC-фасад собирается из тех же деталей: хендлер получает сервис через
+	// композитный интерфейс grpcapi.Shortener, сервер — через NewServerParams
+	// (там же параметры перехватчика аутентификации). Дополнительные опции
+	// (TLS) передаёт main через grpcOpts.
+	grpcHandler := grpcapi.NewShortenerServer(grpcapi.NewShortenerServerParams(cfg, svc, auditor, grpcLog))
+	grpcSrv := grpcapi.NewServer(grpcapi.NewServerParams(cfg, grpcHandler, svc, grpcLog), grpcOpts...)
+
+	return svc, rt, grpcSrv, nil
 }
 
 // closeAuditSinks закрывает приёмники аудита, требующие освобождения ресурсов

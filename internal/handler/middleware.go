@@ -2,7 +2,6 @@ package handler
 
 import (
 	"compress/gzip"
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -294,8 +293,7 @@ func CookieMiddleware(log *zap.Logger, users UserRegistrator, params UserCookieP
 				}
 			}
 
-			ctx := context.WithValue(r.Context(), userIDKey, userID)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(auth.WithUserID(r.Context(), userID)))
 		})
 	}
 }
