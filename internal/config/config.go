@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 type ApplicationConfig struct {
 	LogLevel          string        // уровень логирования ("debug", "info", ...)
 	ServerRunAddress  string        // адрес и порт запуска HTTP-сервера
+	GRPCAddress       string        // адрес и порт запуска gRPC-сервера
 	TargetBaseURL     string        // базовый URL сокращённых ссылок
 	FileStoragePath   string        // путь к файлу сохранения состояния; пусто — файловое хранилище не используется
 	DatabaseDSN       string        // строка подключения к PostgreSQL; пусто — PostgreSQL не используется
@@ -28,6 +30,8 @@ type ApplicationConfig struct {
 	SigningKey        []byte        // ключ подписания JWT
 	CookieUserIDTTL   time.Duration // время жизни cookie, имя которого хранится в CookieUserIDName
 	EnableHTTPS       bool          // включать TLS: флаг -s / переменная ENABLE_HTTPS — запускать сервер через ListenAndServeTLS
+	TrustedSubnet     string        // CIDR доверенной подсети: флаг -t / переменная TRUSTED_SUBNET; пусто — подсеть не задана
+	TrustedSubnetNet  *net.IPNet    // подсеть из TrustedSubnet, разобранная на слое чтения; nil — подсеть не задана
 	AuditFile         string        // путь к файлу-приёмнику аудита; пусто — аудит в файл отключён
 	AuditURL          string        // URL удалённого приёмника аудита; пусто — аудит на удалённый сервер отключён
 	DeadLetterLogFile string        // путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)
@@ -39,8 +43,9 @@ type ApplicationConfig struct {
 //
 // Конфигурация разделена на два слоя:
 //   - readApplicationConfig — слой чтения: считывает значения из файла
-//     конфигурации, флагов и env, не валидируя их содержимое (единственное
-//     исключение — параметр ENABLE_HTTPS, требующий интерпретации как bool);
+//     конфигурации, флагов и env, не валидируя их содержимое (исключения —
+//     параметры, требующие интерпретации на слое чтения: ENABLE_HTTPS как
+//     bool и TRUSTED_SUBNET как CIDR);
 //   - validateApplicationConfig — слой валидации: проверяет, что обязательные
 //     параметры непусты, и возвращает итоговую структуру или ошибку.
 //
@@ -75,12 +80,14 @@ func envOr(key, fallback string) string {
 // (CookieUserIDTTL).
 type fileConfig struct {
 	ServerAddress   *string `json:"server_address"`    // аналог флага -a / переменной SERVER_ADDRESS
+	GRPCAddress     *string `json:"grpc_address"`      // аналог флага -g / переменной GRPC_ADDRESS
 	BaseURL         *string `json:"base_url"`          // аналог флага -b / переменной BASE_URL
 	LogLevel        *string `json:"log_level"`         // аналог флага -l / переменной LOG_LEVEL
 	FileStoragePath *string `json:"file_storage_path"` // аналог флага -f / переменной FILE_STORAGE_PATH
 	DatabaseDSN     *string `json:"database_dsn"`      // аналог флага -d / переменной DATABASE_DSN
 	CookieUserID    *string `json:"cookie_user_id"`    // аналог флага -u / переменной COOKIE_USER_ID
 	EnableHTTPS     *bool   `json:"enable_https"`      // аналог флага -s / переменной ENABLE_HTTPS
+	TrustedSubnet   *string `json:"trusted_subnet"`    // аналог флага -t / переменной TRUSTED_SUBNET
 	AuditFile       *string `json:"audit_file"`        // аналог флага -audit-file / переменной AUDIT_FILE
 	AuditURL        *string `json:"audit_url"`         // аналог флага -audit-url / переменной AUDIT_URL
 	DeadLetterFile  *string `json:"dead_letter_file"`  // аналог флага -dead-letter-file / переменной DEAD_LETTER_FILE
@@ -156,12 +163,14 @@ func registerConfigPathFlags(fs *flag.FlagSet, path *string) {
 // до встречи -c, и путь к файлу зависел бы от порядка аргументов.
 func registerFlags(fs *flag.FlagSet, cfg, def *ApplicationConfig) {
 	fs.StringVar(&cfg.ServerRunAddress, "a", def.ServerRunAddress, "адрес и порт для запуска сервера")
+	fs.StringVar(&cfg.GRPCAddress, "g", def.GRPCAddress, "адрес и порт для запуска gRPC-сервера")
 	fs.StringVar(&cfg.TargetBaseURL, "b", def.TargetBaseURL, "базовый путь целевого URL")
 	fs.StringVar(&cfg.LogLevel, "l", def.LogLevel, "уровень логирования")
 	fs.StringVar(&cfg.DatabaseDSN, "d", def.DatabaseDSN, "строка подключения к базе данных")
 	fs.StringVar(&cfg.FileStoragePath, "f", def.FileStoragePath, "путь к файлу сохранённого состояния хранилища")
 	fs.StringVar(&cfg.CookieUserIDName, "u", def.CookieUserIDName, "имя куки с идентификатором пользователя")
 	fs.BoolVar(&cfg.EnableHTTPS, "s", def.EnableHTTPS, "запускать сервер с поддержкой HTTPS (TLS)")
+	fs.StringVar(&cfg.TrustedSubnet, "t", def.TrustedSubnet, "CIDR доверенной подсети; пусто — /api/internal/stats закрыт для всех")
 	fs.StringVar(&cfg.AuditFile, "audit-file", def.AuditFile, "путь к файловому приёмнику аудита; пустое значение отключает файловый аудит")
 	fs.StringVar(&cfg.AuditURL, "audit-url", def.AuditURL, "URL удалённого приёмника аудита; пустое значение отключает удалённый аудит")
 	fs.StringVar(&cfg.DeadLetterLogFile, "dead-letter-file", def.DeadLetterLogFile, "путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь)")
@@ -220,6 +229,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	const (
 		defaultLogLevel   = "info"
 		defaultRunAddr    = ":8080"
+		defaultGRPCAddr   = ":32000"
 		defaultBaseURL    = "http://localhost:8080"
 		defaultCookieName = "user_id_jwt"
 	)
@@ -246,6 +256,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	def := ApplicationConfig{
 		LogLevel:          orString(fc.LogLevel, defaultLogLevel),
 		ServerRunAddress:  orString(fc.ServerAddress, defaultRunAddr),
+		GRPCAddress:       orString(fc.GRPCAddress, defaultGRPCAddr),
 		TargetBaseURL:     orString(fc.BaseURL, defaultBaseURL),
 		CookieUserIDName:  orString(fc.CookieUserID, defaultCookieName),
 		FileStoragePath:   orString(fc.FileStoragePath, ""),
@@ -254,6 +265,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 		AuditFile:         orString(fc.AuditFile, ""),
 		AuditURL:          orString(fc.AuditURL, ""),
 		EnableHTTPS:       orBool(fc.EnableHTTPS, false),
+		TrustedSubnet:     orString(fc.TrustedSubnet, ""),
 	}
 
 	// Шаг 2: основной парсинг флагов. ExitOnError сохраняет прежнее поведение
@@ -269,6 +281,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	// Шаг 3: переменные окружения перекрывают флаги.
 	cfg.LogLevel = envOr("LOG_LEVEL", cfg.LogLevel)
 	cfg.ServerRunAddress = envOr("SERVER_ADDRESS", cfg.ServerRunAddress)
+	cfg.GRPCAddress = envOr("GRPC_ADDRESS", cfg.GRPCAddress)
 	cfg.TargetBaseURL = envOr("BASE_URL", cfg.TargetBaseURL)
 	cfg.DatabaseDSN = envOr("DATABASE_DSN", cfg.DatabaseDSN)
 	cfg.FileStoragePath = envOr("FILE_STORAGE_PATH", cfg.FileStoragePath)
@@ -276,6 +289,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	cfg.AuditFile = envOr("AUDIT_FILE", cfg.AuditFile)
 	cfg.AuditURL = envOr("AUDIT_URL", cfg.AuditURL)
 	cfg.DeadLetterLogFile = envOr("DEAD_LETTER_FILE", cfg.DeadLetterLogFile)
+	cfg.TrustedSubnet = envOr("TRUSTED_SUBNET", cfg.TrustedSubnet)
 
 	// Ключ подписи JWT: env перекрывает файл, флагом не параметризуется.
 	// Валидация требует непустого значения; хардкод по умолчанию
@@ -291,6 +305,19 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 			return cfg, fmt.Errorf("некорректное значение ENABLE_HTTPS %q: %w", envHTTPS, err)
 		}
 		cfg.EnableHTTPS = enabled
+	}
+
+	// TRUSTED_SUBNET — параметр, требующий интерпретации на слое чтения
+	// (net.ParseCIDR). Пустое значение допустимо и означает «подсеть не
+	// задана»: TrustedSubnetNet остаётся nil, и эндпоинт /api/internal/stats
+	// закрыт для всех. Невалидный CIDR — ошибка запуска независимо от
+	// источника значения: разбор строки единый.
+	if cfg.TrustedSubnet != "" {
+		_, ipNet, err := net.ParseCIDR(cfg.TrustedSubnet)
+		if err != nil {
+			return cfg, fmt.Errorf("некорректное значение доверенной подсети %q: %w", cfg.TrustedSubnet, err)
+		}
+		cfg.TrustedSubnetNet = ipNet
 	}
 
 	// Значение по умолчанию, не параметризуемое извне
@@ -312,6 +339,9 @@ var ErrEmptySigningKey = errors.New("SIGNING_KEY не задан (использ
 func validateApplicationConfig(cfg ApplicationConfig) (ApplicationConfig, error) {
 	if cfg.ServerRunAddress == "" {
 		return cfg, fmt.Errorf("SERVER_ADDRESS не задан (используйте флаг -a, переменную окружения SERVER_ADDRESS или ключ server_address в файле конфигурации)")
+	}
+	if cfg.GRPCAddress == "" {
+		return cfg, fmt.Errorf("GRPC_ADDRESS не задан (используйте флаг -g, переменную окружения GRPC_ADDRESS или ключ grpc_address в файле конфигурации)")
 	}
 	if cfg.TargetBaseURL == "" {
 		return cfg, fmt.Errorf("BASE_URL не задан (используйте флаг -b, переменную окружения BASE_URL или ключ base_url в файле конфигурации)")

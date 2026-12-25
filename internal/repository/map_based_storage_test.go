@@ -1033,3 +1033,100 @@ func (suite *MapBasedDBTestSuite) TestIndexInvariant_AfterMixedOperations() {
 	suite.Require().NoError(suite.storage.DeleteByTokens(ctx, []string{goToken, mailToken}))
 	suite.checkIndexInvariantOn(suite.storage)
 }
+
+// Stats
+
+func (suite *MapBasedDBTestSuite) TestStats_InitialState() {
+	// Контекст:
+	// (yandexToken -> yandexURL) уже лежат в хранилище за userID;
+	// других данных в нём нет
+
+	urls, users, err := suite.storage.Stats(context.Background())
+	suite.Require().NoError(err)
+	suite.Equal(1, urls)
+	suite.Equal(1, users)
+}
+
+func (suite *MapBasedDBTestSuite) TestStats_ExcludesSoftDeleted() {
+	// Контекст:
+	// (yandexToken -> yandexURL) уже лежат в хранилище;
+	// других данных в нём нет
+	// Мягко удалённая запись в счётчик URL не попадает,
+	// пользователь при этом остаётся учтённым
+
+	ctx := context.Background()
+
+	suite.Require().NoError(suite.storage.Store(ctx, mailToken, mailURL, userID))
+	suite.markYandexDeleted()
+
+	urls, users, err := suite.storage.Stats(ctx)
+	suite.Require().NoError(err)
+	suite.Equal(1, urls) // осталась только mail-запись
+	suite.Equal(1, users)
+}
+
+func (suite *MapBasedDBTestSuite) TestStats_MultipleUsers() {
+	// Контекст:
+	// (yandexToken -> yandexURL) уже лежат в хранилище;
+	// других данных в нём нет
+	// Пользователи считаются все, включая тех, чьи URL удалены
+
+	ctx := context.Background()
+
+	uid2, err := suite.storage.CreateUser(ctx)
+	suite.Require().NoError(err)
+	suite.Require().NoError(suite.storage.Store(ctx, mailToken, mailURL, uid2))
+
+	urls, users, err := suite.storage.Stats(ctx)
+	suite.Require().NoError(err)
+	suite.Equal(2, urls)
+	suite.Equal(2, users)
+
+	// Мягкое удаление у первого пользователя: URL -1, пользователи на месте
+	suite.markYandexDeleted()
+
+	urls, users, err = suite.storage.Stats(ctx)
+	suite.Require().NoError(err)
+	suite.Equal(1, urls)
+	suite.Equal(2, users)
+}
+
+func (suite *MapBasedDBTestSuite) TestStats_AfterHardDeletion() {
+	// Контекст:
+	// (yandexToken -> yandexURL) уже лежат в хранилище;
+	// других данных в нём нет
+	// Жёсткое удаление убирает запись из data,
+	// пользовательская запись остаётся (с пустым списком токенов)
+
+	ctx := context.Background()
+
+	suite.Require().NoError(suite.storage.DeleteByTokens(ctx, []string{yandexToken}))
+
+	urls, users, err := suite.storage.Stats(ctx)
+	suite.Require().NoError(err)
+	suite.Equal(0, urls)
+	suite.Equal(1, users)
+}
+
+func (suite *MapBasedDBTestSuite) TestStats_SurvivesSaveLoad() {
+	// Круг Save/Load сохраняет обе величины статистики:
+	// активные URL (за вычетом мягко удалённых) и пользователи
+
+	ctx := context.Background()
+
+	uid2, err := suite.storage.CreateUser(ctx)
+	suite.Require().NoError(err)
+	suite.Require().NoError(suite.storage.Store(ctx, mailToken, mailURL, uid2))
+	suite.markYandexDeleted()
+
+	path := filepath.Join(suite.T().TempDir(), "state.json")
+	suite.Require().NoError(suite.storage.SaveToFile(path))
+
+	loaded := NewLocalStorage()
+	suite.Require().NoError(loaded.LoadFromFile(path))
+
+	urls, users, err := loaded.Stats(ctx)
+	suite.Require().NoError(err)
+	suite.Equal(1, urls)
+	suite.Equal(2, users)
+}

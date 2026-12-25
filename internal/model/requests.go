@@ -1,10 +1,12 @@
-// Package model описывает структуры запросов и ответов HTTP API и типы,
-// которыми обмениваются слои хендлеров и сервиса.
+// Package model описывает структуры запросов и ответов транспортного API
+// (HTTP и gRPC) и типы, которыми обмениваются слои хендлеров и сервиса.
 package model
 
 type (
-	// ShortenReq — тело запроса POST /api/shorten;
-	// URL — сокращаемая ссылка.
+	// ShortenReq — тело запроса POST /api/shorten и общий контракт валидации
+	// сокращаемого URL: хендлеры любого транспорта (HTTP и gRPC) собирают
+	// структуру из входного сообщения и валидируют её одним правилом
+	// (valid.ValidateStruct с тегом "url,required"). URL — сокращаемая ссылка.
 	ShortenReq struct {
 		URL string `json:"url" valid:"url,required"`
 	}

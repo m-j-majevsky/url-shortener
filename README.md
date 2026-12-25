@@ -21,6 +21,7 @@ HTTP-сервис сокращения длинных ссылок. Пользо
   - [Подключение к PostgreSQL](#подключение-к-postgresql)
   - [Параметры, не задаваемые извне](#параметры-не-задаваемые-извне)
   - [HTTPS](#https)
+- [gRPC API](#grpc-api)
 - [Миграции базы данных](#миграции-базы-данных)
 - [Статический анализатор (cmd/staticlint)](#статический-анализатор-cmdstaticlint)
 - [Генератор Reset (cmd/reset)](#генератор-reset-cmdreset)
@@ -61,6 +62,10 @@ URL, генерирует токен из [0-9a-zA-Z] (base62) длиной 6–
 переполнении очереди или ошибке хранилища пары (токен, пользователь) дозаписываются
 в dead-letter-файл. Аудит запросов (`shorten`, `follow`) отправляется в приёмники:
 файловый и/или удалённый HTTP — паттерн «Наблюдатель».
+
+Для внутренних нужд сервис отдаёт агрегированную статистику
+(`GET /api/internal/stats`); доступ ограничен доверенной подсетью
+(см. [Доверенная подсеть и внутренний API](#доверенная-подсеть-и-внутренний-api)).
 
 ## Требования к окружению
 
@@ -237,12 +242,14 @@ go list -f '{{.ImportPath}}: {{.Doc}}' ./...
 | Ключ | Аналог-флаг | Аналог-env |
 |---|---|---|
 | `server_address` | `-a` | `SERVER_ADDRESS` |
+| `grpc_address` | `-g` | `GRPC_ADDRESS` |
 | `base_url` | `-b` | `BASE_URL` |
 | `log_level` | `-l` | `LOG_LEVEL` |
 | `file_storage_path` | `-f` | `FILE_STORAGE_PATH` |
 | `database_dsn` | `-d` | `DATABASE_DSN` |
 | `cookie_user_id` | `-u` | `COOKIE_USER_ID` |
 | `enable_https` | `-s` | `ENABLE_HTTPS` |
+| `trusted_subnet` | `-t` | `TRUSTED_SUBNET` |
 | `audit_file` | `-audit-file` | `AUDIT_FILE` |
 | `audit_url` | `-audit-url` | `AUDIT_URL` |
 | `dead_letter_file` | `-dead-letter-file` | `DEAD_LETTER_FILE` |
@@ -253,6 +260,7 @@ go list -f '{{.ImportPath}}: {{.Doc}}' ./...
 ```json
 {
   "server_address": ":8080",
+  "grpc_address": ":32000",
   "base_url": "http://localhost:8080",
   "log_level": "info",
   "enable_https": false,
@@ -279,12 +287,14 @@ CONFIG=config.json ./bin/shortener
 |---|---|---|
 | `-c`, `-config` | Путь к файлу конфигурации (JSON); перекрывается переменной `CONFIG` — см. [Файл конфигурации](#файл-конфигурации) | (нет) |
 | `-a` | Адрес и порт запуска HTTP-сервера | `:8080` |
+| `-g` | Адрес и порт запуска gRPC-сервера | `:32000` |
 | `-b` | Базовый URL сокращённых ссылок | `http://localhost:8080` |
 | `-l` | Уровень логирования (`debug`, `info`, `warn`, `error`) | `info` |
 | `-d` | Строка подключения к PostgreSQL (включает режим БД) | (нет) |
 | `-f` | Путь к файлу состояния локального хранилища | (нет) |
 | `-u` | Имя cookie с JWT пользователя | `user_id_jwt` |
 | `-s` | Запуск сервера с поддержкой HTTPS (TLS) — см. [HTTPS](#https) | `false` |
+| `-t` | CIDR доверенной подсети внутреннего API — см. [Доверенная подсеть и внутренний API](#доверенная-подсеть-и-внутренний-api) | (нет; подсеть не задана) |
 | `-audit-file` | Путь к файловому приёмнику аудита | (нет, аудит отключён) |
 | `-audit-url` | URL удалённого приёмника аудита | (нет, аудит отключён) |
 | `-dead-letter-file` | Путь к dead-letter-файлу — журналу потерянных пар (токен, пользователь) | `emergency_dead_letter.log` во временном каталоге ОС |
@@ -295,6 +305,7 @@ CONFIG=config.json ./bin/shortener
 |---|---|---|
 | `CONFIG` | Путь к файлу конфигурации (JSON); перекрывает флаги `-c`/`-config` — см. [Файл конфигурации](#файл-конфигурации) | (нет) |
 | `SERVER_ADDRESS` | Адрес и порт запуска HTTP-сервера | `:8080` |
+| `GRPC_ADDRESS` | Адрес и порт запуска gRPC-сервера | `:32000` |
 | `BASE_URL` | Базовый URL сокращённых ссылок | `http://localhost:8080` |
 | `LOG_LEVEL` | Уровень логирования | `info` |
 | `DATABASE_DSN` | Строка подключения к PostgreSQL | (нет) |
@@ -304,9 +315,10 @@ CONFIG=config.json ./bin/shortener
 | `AUDIT_FILE` | Путь к файловому приёмнику аудита | (нет) |
 | `AUDIT_URL` | URL удалённого приёмника аудита | (нет) |
 | `ENABLE_HTTPS` | Включить HTTPS (строгий парсинг bool, см. [HTTPS](#https)) | (нет; отключено) |
+| `TRUSTED_SUBNET` | CIDR доверенной подсети внутреннего API — см. [Доверенная подсеть и внутренний API](#доверенная-подсеть-и-внутренний-api) | (нет; подсеть не задана) |
 | `DEAD_LETTER_FILE` | Путь к dead-letter-файлу | `emergency_dead_letter.log` во временном каталоге ОС |
 
-Обязательные параметры — `SERVER_ADDRESS`, `BASE_URL`, `LOG_LEVEL`. Ключ подписи
+Обязательные параметры — `SERVER_ADDRESS`, `GRPC_ADDRESS`, `BASE_URL`, `LOG_LEVEL`. Ключ подписи
 JWT задаётся переменной окружения `SIGNING_KEY` (предпочтительно) или ключом
 `signing_key` файла конфигурации; env перекрывает файл. Если ключ не задан ни там,
 ни там, сервис не падает, а подставляет резервный ключ — эта ветка существует для
@@ -386,6 +398,124 @@ SAN-записи сертификата синхронизируются с ад
 Прочее: поверх TLS автоматически включается HTTP/2 (`ListenAndServeTLS`);
 ошибки TLS-рукопожатий от клиентов без доверия (например, `curl` без `-k`)
 пишутся в общий zap-лог через `ErrorLog` сервера.
+
+### Доверенная подсеть и внутренний API
+
+Параметр задаёт доверенную подсеть для внутреннего API (`GET /api/internal/stats`
+— статистика сервиса: число сокращённых URL и число пользователей). Формат —
+запись CIDR (например, `10.0.0.0/8`); поддерживаются IPv4 и IPv6. Задаётся
+флагом `-t`, переменной `TRUSTED_SUBNET` или ключом `trusted_subnet` файла
+конфигурации; приоритеты источников — стандартные, как у остальных опций.
+
+При запросе эндпоинта проверяется, что IP из заголовка `X-Real-IP` входит в 
+подсеть; иначе — **403 Forbidden**.
+
+- **Подсеть не задана** — эндпоинт закрыт для любого входящего запроса
+  (fail-closed).
+- **Невалидный CIDR** — ошибка запуска с сообщением о некорректном значении,
+  независимо от источника значения.
+
+Пример запуска с доступом для локальной подсети:
+
+```bash
+./bin/shortener -t 192.168.1.0/24
+curl -H "X-Real-IP: 192.168.1.10" http://localhost:8080/api/internal/stats
+```
+
+Подробности конфигурации — в [internal/config/README.md](internal/config/README.md),
+механики проверки — в [internal/handler/README.md](internal/handler/README.md)
+и [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## gRPC API
+
+Наряду с HTTP сервис всегда поднимает gRPC-сервер — отдельная опция включения
+не нужна, оба сервера стартуют вместе. Адрес и порт задаются флагом `-g`,
+переменной `GRPC_ADDRESS` или ключом `grpc_address` файла конфигурации
+(см. [Конфигурация](#конфигурация)); по умолчанию `:32000`. При `-s` gRPC-сервер
+тоже работает по TLS, с отдельным самоподписанным сертификатом и ALPN `h2`.
+
+Контракт — [api/shortener.proto](api/shortener.proto) (краткое описание —
+[api/README.md](api/README.md)); в сервере включена gRPC-reflection, поэтому
+grpcurl работает без `-proto`. Три операции зеркально повторяют подмножество
+HTTP API; бизнес-логика общая — оба сервера работают над одним экземпляром
+`internal/service.Shortener`, поведение (включая аудит) эквивалентно.
+Реализация — `internal/grpc` (`service.go`, `server.go`, `interceptors.go`).
+
+| RPC | Аналог HTTP | Доступ |
+|---|---|---|
+| `ShortenURL` | `POST /api/shorten` | по токену (metadata) |
+| `ExpandURL` | `GET /<id>` | публичный |
+| `ListUserURLs` | `GET /api/user/urls` | по токену (metadata) |
+
+**Токен пользователя.** Передаётся в metadata-заголовке `authorization` — тем
+же JWT, что и в cookie HTTP-интерфейса. Важно: токен передаётся **сырым, без
+префикса `Bearer`**. Перехватчик разбирает значение заголовка как JWT целиком;
+с `Bearer <token>` разбор не удастся, запрос будет считан анонимным, и на
+каждый `ShortenURL` молча создастся новый пользователь: внешне всё работает,
+но история ссылок оказывается пустой. Механизм аутентификации —
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+Заголовка нет или токен невалиден — сервер создаёт пользователя и возвращает
+новый токен в заголовке `authorization` ответа (зеркально выдаче cookie в HTTP).
+Заголовок, выставленный через `grpc.SetHeader`, уходит клиенту даже при
+ошибочном завершении RPC, поэтому токен можно забрать и из неуспешного ответа.
+Токен с неизвестным серверу userID (например, после сброса хранилища)
+завершает вызов статусом `Unauthenticated`.
+
+Коды ошибок:
+
+| Код | Когда возникает | Аналог HTTP |
+|---|---|---|
+| `InvalidArgument` | URL или токен не прошли валидацию | `400` |
+| `AlreadyExists` | исходный URL уже сокращён ранее | `409` |
+| `NotFound` | токен не найден либо запись мягко удалена | `400` / `410` |
+| `Internal` | прочие ошибки сервиса | `500` |
+
+Отдельного кода для «410 Gone» в gRPC нет — удалённая запись сигнализируется
+`NotFound` (это же зафиксировано в комментариях proto). Конфликт не теряет
+данные: короткая ссылка уже существующей записи передаётся в деталях ошибки —
+сообщении `URLAlreadyExists`.
+
+### Примеры grpcurl
+
+Сервер без `-s` слушает plain text — grpcurl нужен флаг `-plaintext`
+(он по умолчанию заходит на TLS). При запуске приложения с флагом `-s` 
+замените `-plaintext` на `-insecure` (для самоподписанного сертификата) 
+или `-cacert <файл>`.
+
+Сокращение URL анонимным клиентом; полученный токен — в заголовках ответа
+(флаг `-vv` выводит их):
+
+```bash
+grpcurl -plaintext -vv -d '{"url": "https://example.org"}' \
+  localhost:32000 urlshortener.v1.ShortenerService/ShortenURL
+```
+
+Повторное сокращение с полученным токеном (вставьте его из заголовка
+`authorization` первого ответа вручную); при конфликте grpcurl покажет
+детали ошибки с короткой ссылкой существующей записи:
+
+```bash
+grpcurl -plaintext -vv -d '{"url": "https://example.org"}' \
+  -H "authorization: <JWT из заголовка authorization первого ответа>" \
+  localhost:32000 urlshortener.v1.ShortenerService/ShortenURL
+```
+
+Список URL пользователя:
+
+```bash
+grpcurl -plaintext -vv -d '{}' \
+  -H "authorization: <JWT из заголовка authorization первого ответа>" \
+  localhost:32000 urlshortener.v1.ShortenerService/ListUserURLs
+```
+
+Раскрытие ссылки (публично; возвращает исходный URL строкой — редиректная
+семантика HTTP в gRPC не воспроизводится):
+
+```bash
+grpcurl -plaintext -vv -d '{"id": "<токен короткой ссылки>"}' \
+  localhost:32000 urlshortener.v1.ShortenerService/ExpandURL
+```
 
 ## Миграции базы данных
 
@@ -562,6 +692,7 @@ go test -v -cover ./internal/service
 | `internal/audit` | `httptest.Server`, тестовые приёмники | suite; Broadcaster, дроп-счётчик, graceful stop |
 | `internal/auth` | не требуется (чистая логика JWT) | testify assert |
 | `internal/encoding` | не требуется (чистая функция) | Table-driven |
+| `internal/grpc` | mockery-моки `Shortener` + bufconn; wire-тесты — реальный сервис над `LocalStorage` | сервер в памяти без сети: коды ошибок, выдача токена в metadata, аудит, конкурентность (`-race`); wire-тесты: оба транспорта поверх одного экземпляра сервиса |
 
 ### Мокирование БД (pgxmock)
 
@@ -610,6 +741,19 @@ go test -tags=integration -run TestPgStorage_Integration ./internal/repository/
 
 Тесты поднимают свою схему и проверяют семантику xmax-трюка на реальной БД,
 включая сохранение точной копии удалённой строки.
+
+Помимо них, wire-интеграционные тесты gRPC-транспорта
+(`internal/grpc/integration_test.go`) не требуют build-тега и внешних
+зависимостей: один экземпляр `service.Shortener` над `LocalStorage`
+подключён к обоим транспортам — HTTP через `httptest.NewServer` с реальным
+роутером (полная цепочка middleware), gRPC через `bufconn` с реальной
+цепочкой перехватчиков. Проверяется кросс-транспортная эквивалентность:
+ссылка, созданная одним транспортом, видна другому (чтение, редирект,
+список пользователя); токен одного транспорта работает в другом
+(cookie ↔ metadata `authorization`); конфликт и аудит симметричны; удаление
+через HTTP наблюдаемо обоими транспортами (см. ARCHITECTURE.md,
+«Wire-интеграционные тесты»).
+
 
 ### Подсчёт покрытия
 
@@ -707,11 +851,11 @@ benchstat только по повторам) и по блоку на каждо
 
 ```
 url-shortener/
-├── api/                     # Краткое описание HTTP API
+├── api/                     # Контракт gRPC: shortener.proto, сгенерированный код, README
 ├── cmd/
 │   ├── shortener/           # Точка входа: конфигурация, выбор хранилища,
 │   │   │                    # instance lock, graceful shutdown, аудит,
-│   │   │                    # pprof-сервер (PPROF_ADDR), TLS (HTTPS)
+│   │   │                    # pprof-сервер (PPROF_ADDR), TLS (HTTPS), gRPC-сервер
 │   │   ├── main.go
 │   │   └── https.go
 │   ├── loadgen/             # Генератор нагрузки: post/get/batch, diff_base
@@ -725,12 +869,12 @@ url-shortener/
 │   │   └── db/              # Разбор строки подключения к PostgreSQL (DSN)
 │   ├── crypto/              # Провайдер случайных байт (crypto/rand)
 │   ├── encoding/            # Кодирование base62
+│   ├── grpc/                # gRPC-транспорт: сервис, перехватчики, bufconn-тесты
 │   ├── handler/             # HTTP-хендлеры (chi), CookieMiddleware, GzipMiddleware
 │   ├── logger/              # Инициализация zap-логгера
 │   ├── model/               # DTO запросов/ответов API
 │   ├── repository/          # Хранилища: PostgreSQL (pgx v5) и LocalStorage
-│   ├── service/             # Бизнес-логика: токены, ретраи, очередь удалений, dead-letter
-│   └── trash/               # Архив отработанных решений
+│   └── service/             # Бизнес-логика: токены, ретраи, очередь удалений, dead-letter
 ├── migrations/              # SQL-миграции (embed в бинарник) и RunMigrations
 ├── pkg/                     # Пакеты общего назначения
 │   └── pool/                # Типобезопасный пул переиспользуемых объектов
