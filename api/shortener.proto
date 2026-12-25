@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+//
+// Контракт gRPC-API сервиса сокращения URL.
+//
+// Из этого файла генерируются api/shortener.pb.go и api/shortener_grpc.pb.go:
+// сгенерированный код коммитится в репозиторий и не редактируется вручную.
+// Перегенерация — make proto (см. Makefile).
+
+edition = "2023";
+
+// Версионированное proto-пространство имён: обратные изменения в контракт
+// потребуют нового мажорного сегмента (urlshortener.v2 и т. д.).
+package urlshortener.v1;
+
+import "google/protobuf/empty.proto";
+
+// go_package: путь Go-пакета для кодогенерации (paths=source_relative кладёт
+// сгенерированные файлы в api/); имя Go-пакета после ";" — api.
+option go_package = "github.com/m-j-majevsky/url-shortener/api;api";
+
+// ShortenerService — gRPC-фасад над теми же операциями сервиса, что и
+// HTTP-хендлеры (internal/service.Shortener). Сопоставление с HTTP API:
+//
+//	ShortenURL    — POST /api/shorten
+//	ExpandURL     — GET /<id> (публичный, как и HTTP-редирект)
+//	ListUserURLs  — GET /api/user/urls
+//
+// Авторизация — заголовок metadata "authorization" с тем же JWT-токеном,
+// что и в cookie HTTP-интерфейса (см. internal/auth). При первом запросе
+// без токена сервер создаёт пользователя и возвращает новый токен в
+// metadata ответа, зеркально выдаче cookie в HTTP.
+service ShortenerService {
+  // ShortenURL сокращает исходный URL и возвращает короткую ссылку.
+  //
+  // Коды ошибок: codes.InvalidArgument — URL не прошёл валидацию
+  // (аналог HTTP 400); codes.AlreadyExists — исходный URL уже сокращён
+  // ранее (аналог HTTP 409); codes.NotFound / codes.Internal — по правилам
+  // сопоставления ошибок в internal/grpc/service.go.
+  //
+  // Конфликт (codes.AlreadyExists) не теряет данные: короткая ссылка уже
+  // существующей записи передаётся в деталях ошибки — сообщении
+  // URLAlreadyExists. В HTTP конфликт сопровождается телом с полем result;
+  // rich error model — gRPC-способ передать те же данные в ошибке.
+  rpc ShortenURL(URLShortenRequest) returns (URLShortenResponse);
+
+  // ExpandURL возвращает исходный URL по токену короткой ссылки.
+  // Публичный, как HTTP-редирект GET /<id>: interceptor аутентификации
+  // на этот RPC не действует.
+  //
+  // Коды ошибок: codes.InvalidArgument — токен не является корректным
+  // Base62 (аналог HTTP 400); codes.NotFound — токен не найден или запись
+  // мягко удалена (аналог HTTP 400 и HTTP 410 соответственно; отдельного
+  // gRPC-кода для «410 Gone» нет, см. internal/grpc/service.go).
+  // В отличие от HTTP-редиректа 307 метод возвращает исходный URL строкой:
+  // редирект — транспортная семантика HTTP, gRPC её не воспроизводит.
+  rpc ExpandURL(URLExpandRequest) returns (URLExpandResponse);
+
+  // ListUserURLs возвращает все URL текущего пользователя.
+  // Пустой запрос: параметров у операции нет (аналог GET /api/user/urls).
+  // Коды ошибок: codes.NotFound / codes.Internal — по правилам
+  // сопоставления ошибок в internal/grpc/service.go.
+  rpc ListUserURLs(google.protobuf.Empty) returns (UserURLsResponse);
+}
+
+message URLShortenRequest {
+  // Исходный URL для сокращения; валидируется тем же правилом, что и
+  // POST /api/shorten (model.ShortenReq).
+  string url = 1;
+}
+
+message URLShortenResponse {
+  // Короткая ссылка с префиксом baseURL — как поле result в HTTP-ответе.
+  string result = 1;
+}
+
+message URLExpandRequest {
+  // Токен короткой ссылки (без baseURL).
+  string id = 1;
+}
+
+message URLExpandResponse {
+  // Исходный URL; для удалённой записи — ErrTokenIsDeleted (codes.NotFound).
+  string result = 1;
+}
+
+message UserURLsResponse {
+  repeated URLData url = 1;
+}
+
+message URLData {
+  // Короткая ссылка с префиксом baseURL.
+  string short_url = 1;
+  // Исходный URL.
+  string original_url = 2;
+}
+
+// URLAlreadyExists — детали ошибки codes.AlreadyExists при ShortenURL:
+// исходный URL уже был сокращён ранее (возможно, другим пользователем),
+// зеркально HTTP-ответу 409 Conflict, который тоже содержит короткую ссылку.
+message URLAlreadyExists {
+  // Короткая ссылка с префиксом baseURL, выданная за исходный URL прежде.
+  string short_url = 1;
+}

@@ -22,6 +22,7 @@ import (
 type ApplicationConfig struct {
 	LogLevel          string        // уровень логирования ("debug", "info", ...)
 	ServerRunAddress  string        // адрес и порт запуска HTTP-сервера
+	GRPCAddress       string        // адрес и порт запуска gRPC-сервера
 	TargetBaseURL     string        // базовый URL сокращённых ссылок
 	FileStoragePath   string        // путь к файлу сохранения состояния; пусто — файловое хранилище не используется
 	DatabaseDSN       string        // строка подключения к PostgreSQL; пусто — PostgreSQL не используется
@@ -79,6 +80,7 @@ func envOr(key, fallback string) string {
 // (CookieUserIDTTL).
 type fileConfig struct {
 	ServerAddress   *string `json:"server_address"`    // аналог флага -a / переменной SERVER_ADDRESS
+	GRPCAddress     *string `json:"grpc_address"`      // аналог флага -g / переменной GRPC_ADDRESS
 	BaseURL         *string `json:"base_url"`          // аналог флага -b / переменной BASE_URL
 	LogLevel        *string `json:"log_level"`         // аналог флага -l / переменной LOG_LEVEL
 	FileStoragePath *string `json:"file_storage_path"` // аналог флага -f / переменной FILE_STORAGE_PATH
@@ -161,6 +163,7 @@ func registerConfigPathFlags(fs *flag.FlagSet, path *string) {
 // до встречи -c, и путь к файлу зависел бы от порядка аргументов.
 func registerFlags(fs *flag.FlagSet, cfg, def *ApplicationConfig) {
 	fs.StringVar(&cfg.ServerRunAddress, "a", def.ServerRunAddress, "адрес и порт для запуска сервера")
+	fs.StringVar(&cfg.GRPCAddress, "g", def.GRPCAddress, "адрес и порт для запуска gRPC-сервера")
 	fs.StringVar(&cfg.TargetBaseURL, "b", def.TargetBaseURL, "базовый путь целевого URL")
 	fs.StringVar(&cfg.LogLevel, "l", def.LogLevel, "уровень логирования")
 	fs.StringVar(&cfg.DatabaseDSN, "d", def.DatabaseDSN, "строка подключения к базе данных")
@@ -226,6 +229,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	const (
 		defaultLogLevel   = "info"
 		defaultRunAddr    = ":8080"
+		defaultGRPCAddr   = ":32000"
 		defaultBaseURL    = "http://localhost:8080"
 		defaultCookieName = "user_id_jwt"
 	)
@@ -252,6 +256,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	def := ApplicationConfig{
 		LogLevel:          orString(fc.LogLevel, defaultLogLevel),
 		ServerRunAddress:  orString(fc.ServerAddress, defaultRunAddr),
+		GRPCAddress:       orString(fc.GRPCAddress, defaultGRPCAddr),
 		TargetBaseURL:     orString(fc.BaseURL, defaultBaseURL),
 		CookieUserIDName:  orString(fc.CookieUserID, defaultCookieName),
 		FileStoragePath:   orString(fc.FileStoragePath, ""),
@@ -276,6 +281,7 @@ func readApplicationConfig(args []string) (ApplicationConfig, error) {
 	// Шаг 3: переменные окружения перекрывают флаги.
 	cfg.LogLevel = envOr("LOG_LEVEL", cfg.LogLevel)
 	cfg.ServerRunAddress = envOr("SERVER_ADDRESS", cfg.ServerRunAddress)
+	cfg.GRPCAddress = envOr("GRPC_ADDRESS", cfg.GRPCAddress)
 	cfg.TargetBaseURL = envOr("BASE_URL", cfg.TargetBaseURL)
 	cfg.DatabaseDSN = envOr("DATABASE_DSN", cfg.DatabaseDSN)
 	cfg.FileStoragePath = envOr("FILE_STORAGE_PATH", cfg.FileStoragePath)
@@ -333,6 +339,9 @@ var ErrEmptySigningKey = errors.New("SIGNING_KEY не задан (использ
 func validateApplicationConfig(cfg ApplicationConfig) (ApplicationConfig, error) {
 	if cfg.ServerRunAddress == "" {
 		return cfg, fmt.Errorf("SERVER_ADDRESS не задан (используйте флаг -a, переменную окружения SERVER_ADDRESS или ключ server_address в файле конфигурации)")
+	}
+	if cfg.GRPCAddress == "" {
+		return cfg, fmt.Errorf("GRPC_ADDRESS не задан (используйте флаг -g, переменную окружения GRPC_ADDRESS или ключ grpc_address в файле конфигурации)")
 	}
 	if cfg.TargetBaseURL == "" {
 		return cfg, fmt.Errorf("BASE_URL не задан (используйте флаг -b, переменную окружения BASE_URL или ключ base_url в файле конфигурации)")

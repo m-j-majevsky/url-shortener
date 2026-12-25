@@ -28,6 +28,8 @@
 #   make bench                           # прогнать бенчмарки (encoding, service, repository, handler)
 #   make loadgen                         # собрать генератор нагрузки в ./bin/loadgen
 #   make staticlint                      # собрать и прогнать статический анализатор
+#   make proto                           # сгенерировать Go-код из api/shortener.proto
+#   make proto-deps                      # установить protoc-плагины (зафиксированные версии)
 #
 # Миграции не требуют отдельной цели: SQL-скрипты встроены в бинарник
 # (go:embed в migrations/migrate.go) и накатываются автоматически при старте
@@ -54,6 +56,16 @@ STATICLINT_PKGS_3 := ./cmd/reset
 # Инструменты форматирования
 GOFMT     := gofmt
 GOIMPORTS := goimports
+
+# gRPC-кодогенерация: компилятор protoc ставится системно (v32+ для edition 2023),
+# Go-плагины — через go install, версии зафиксированы для воспроизводимости.
+# Сгенерированные файлы (api/shortener.pb.go, api/shortener_grpc.pb.go)
+# коммитятся в репозиторий и не редактируются вручную.
+PROTOC               := protoc
+PROTOC_GEN_GO_VER    := v1.36.6
+PROTOC_GRPC_GO_VER   := v1.5.1
+PROTOC_GEN_GO        := protoc-gen-go
+PROTOC_GEN_GO_GRPC   := protoc-gen-go-grpc
 COVER    := coverage.out
 COVER_F  := coverage_filtered.out
 
@@ -69,7 +81,7 @@ BUILD_DATE := $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null)
 LDFLAGS    := -X main.buildVersion=$(VERSION) -X main.buildDate=$(BUILD_DATE) -X main.buildCommit=$(COMMIT)
 
-.PHONY: all build run test test-integration test-pkg test-v cover cover-html mocks generate tidy fmt fmt-imports fmt-check vet lint bench loadgen staticlint clean
+.PHONY: all build run test test-integration test-pkg test-v cover cover-html mocks generate tidy fmt fmt-imports fmt-check vet lint bench loadgen staticlint proto proto-deps clean
 
 # ---- Комплексные цели ----
 
@@ -127,6 +139,24 @@ mocks:
 # Короткий прогон — go run; go build не нужен, утилита одноразовая.
 generate:
 	go run ./cmd/reset .
+
+# ---- gRPC: кодогенерация ----
+
+# Установка protoc-плагинов, если их нет в PATH (по аналогии с fmt-imports).
+proto-deps:
+	@command -v $(PROTOC_GEN_GO) >/dev/null 2>&1 || go install google.golang.org/protobuf/cmd/$(PROTOC_GEN_GO)@$(PROTOC_GEN_GO_VER)
+	@command -v $(PROTOC_GEN_GO_GRPC) >/dev/null 2>&1 || go install google.golang.org/grpc/cmd/$(PROTOC_GEN_GO_GRPC)@$(PROTOC_GRPC_GO_VER)
+
+# Перегенерация Go-кода из api/shortener.proto.
+# paths=source_relative — файлы кладутся рядом с proto (в api/);
+# default_api_level=API_OPAQUE — Opaque API, как в уроке курса.
+# Требуется protoc v32+ (system-wide) и плагины из цели proto-deps.
+proto: proto-deps
+	$(PROTOC) \
+		--go_out=. --go_opt=paths=source_relative \
+		--go_opt=default_api_level=API_OPAQUE \
+		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
+		api/shortener.proto
 
 # ---- Модули ----
 

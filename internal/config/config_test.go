@@ -40,6 +40,7 @@ import (
 var configEnvKeys = []string{
 	"CONFIG",
 	"SERVER_ADDRESS",
+	"GRPC_ADDRESS",
 	"BASE_URL",
 	"LOG_LEVEL",
 	"FILE_STORAGE_PATH",
@@ -78,6 +79,7 @@ func defaultWant() ApplicationConfig {
 	return ApplicationConfig{
 		LogLevel:          "info",
 		ServerRunAddress:  ":8080",
+		GRPCAddress:       ":32000",
 		TargetBaseURL:     "http://localhost:8080",
 		CookieUserIDName:  "user_id_jwt",
 		EnableHTTPS:       false,
@@ -170,6 +172,39 @@ func TestFileAgainstFlagAndEnv(t *testing.T) {
 				w.ServerRunAddress = ":9091"
 				w.TargetBaseURL = "http://env.example"
 				w.EnableHTTPS = true
+			}),
+		},
+		{
+			name:     "grpc_address из файла",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9300"
+			}),
+		},
+		{
+			name:     "флаг -g перекрывает файл",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			args:     []string{"-g", ":9400"},
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9400"
+			}),
+		},
+		{
+			name:     "env GRPC_ADDRESS перекрывает файл и флаг",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			args:     []string{"-g", ":9400"},
+			env:      map[string]string{"GRPC_ADDRESS": ":9500"},
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9500"
 			}),
 		},
 		{
@@ -587,6 +622,11 @@ func TestValidateApplicationConfig(t *testing.T) {
 			name:    "пустой адрес сервера",
 			mutate:  func(c *ApplicationConfig) { c.ServerRunAddress = "" },
 			wantSub: "server_address",
+		},
+		{
+			name:    "пустой gRPC-адрес",
+			mutate:  func(c *ApplicationConfig) { c.GRPCAddress = "" },
+			wantSub: "grpc_address",
 		},
 		{
 			name:    "пустой базовый URL",

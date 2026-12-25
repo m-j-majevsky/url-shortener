@@ -57,6 +57,7 @@
 | Ключ | Аналог-флаг | Аналог-env |
 |---|---|---|
 | `server_address` | `-a` | `SERVER_ADDRESS` |
+| `grpc_address` | `-g` | `GRPC_ADDRESS` |
 | `base_url` | `-b` | `BASE_URL` |
 | `log_level` | `-l` | `LOG_LEVEL` |
 | `file_storage_path` | `-f` | `FILE_STORAGE_PATH` |
@@ -74,6 +75,7 @@
 ```json
 {
   "server_address": ":8080",
+  "grpc_address": ":32000",
   "base_url": "http://localhost:8080",
   "log_level": "info",
   "enable_https": false,
@@ -89,6 +91,12 @@
 CONFIG=config.json ./bin/shortener
 ```
 
+`grpc_address` — адрес и порт gRPC-сервера (`:32000` по умолчанию). Отдельного
+выключателя у gRPC-транспорта нет: оба транспортных сервера стартуют всегда,
+адрес лишь управляет портом и интерфейсом. Проверка валидации требует непустого
+значения — опустошить его можно только явно, например флагом `-g=` или ключом
+`"grpc_address": ""` в файле.
+
 ### Доверенная подсеть
 
 `trusted_subnet` — строковое представление подсети в записи CIDR (например, `10.0.0.0/8`); поддерживаются IPv4 и IPv6 (`net.ParseCIDR`). Значение задаёт доверенную подсеть для внутреннего эндпоинта `/api/internal/stats`: запрос разрешён, только если IP из заголовка `X-Real-IP` входит в подсеть (детали проверки — в документации `internal/handler`). Приоритеты источников — как у остальных параметров.
@@ -103,4 +111,4 @@ CONFIG=config.json ./bin/shortener
 
 `ENABLE_HTTPS` не является обязательным: при отсутствии флага, переменной и ключа файла HTTPS выключен (plain HTTP). Семантика значения переменной — строгая (`strconv.ParseBool`): распознаются `1`, `t`, `T`, `TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`, `false`, `False`; любое другое значение, например `yes` или пустая строка в кавычках, приводит к ошибке запуска. В файле ключ `enable_https` принимает только true/false — неверный тип отсекается разбором JSON.
 
-Обязательные параметры: `SERVER_ADDRESS`/`-a`/`server_address`, `BASE_URL`/`-b`/`base_url`, `LOG_LEVEL`/`-l`/`log_level`, `SIGNING_KEY`/`signing_key`. Сообщения валидации перечисляют все доступные источники каждого параметра.
+Обязательные параметры: `SERVER_ADDRESS`/`-a`/`server_address`, `GRPC_ADDRESS`/`-g`/`grpc_address`, `BASE_URL`/`-b`/`base_url`, `LOG_LEVEL`/`-l`/`log_level`, `SIGNING_KEY`/`signing_key`. Сообщения валидации перечисляют все доступные источники каждого параметра.
