@@ -31,5 +31,16 @@ packages:
       dir: "{{.InterfaceDir}}/mocks"
       filename: "mock_{{.InterfaceName}}.go"
       pkgname: mocks
-      structname: "Mock{{.InterfaceName}}" 
-  
+      structname: "Mock{{.InterfaceName}}"
+  github.com/m-j-majevsky/url-shortener/internal/grpc:
+    interfaces:
+      ShortURLCreator:
+      ShortURLGetter:
+      UserURLsLister:
+      UserRegistrator:
+      Shortener:
+    config:
+      dir: "{{.InterfaceDir}}/mocks"
+      filename: "mock_{{.InterfaceName}}.go"
+      pkgname: mocks
+      structname: "Mock{{.InterfaceName}}"

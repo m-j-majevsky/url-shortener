@@ -1,9 +1,10 @@
 // Package handler содержит HTTP-обработчики сервиса и сборку маршрутов:
 // сокращение ссылок по одной и батчем, редирект, список и удаление
 // ссылок пользователя, проверку доступности БД, статистику сервиса
-// (внутренний API с ограничением по доверенной подсети); поверх
-// маршрутов — middleware cookie-аутентификации, доверенной подсети
-// и сжатия gzip.
+// (внутренний API с двухбарьерным ограничением: источник запроса — из
+// списка доверенных прокси, клиентский IP из заголовка — из доверенной
+// подсети); поверх маршрутов — middleware cookie-аутентификации,
+// доверенных прокси и сжатия gzip.
 package handler
 
 import (
@@ -23,6 +24,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/m-j-majevsky/url-shortener/internal/audit"
+	"github.com/m-j-majevsky/url-shortener/internal/auth"
 	"github.com/m-j-majevsky/url-shortener/internal/config"
 	enc "github.com/m-j-majevsky/url-shortener/internal/encoding"
 	"github.com/m-j-majevsky/url-shortener/internal/logger"
@@ -139,33 +141,27 @@ func NewUserCookieParams(cfg config.ApplicationConfig) UserCookieParams {
 
 // RouterParams — параметры сборки роутера; заполняется NewRouterParams.
 type RouterParams struct {
-	Service    Shortener
-	Logger     *zap.Logger
-	BaseURL    string
-	UserCookie UserCookieParams
-	// TrustedSubnet — доверенная подсеть внутреннего API (/api/internal/stats).
-	// nil (значение по умолчанию) означает, что доступ к внутреннему API
-	// закрыт для любого запроса.
-	TrustedSubnet *net.IPNet
-	Auditor       audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён.
+	Service        Shortener
+	Logger         *zap.Logger
+	BaseURL        string
+	UserCookie     UserCookieParams
+	TrustedProxies []*net.IPNet   // сети доверенных прокси внутреннего API
+	TrustedSubnet  *net.IPNet     // доверенная подсеть клиентов внутреннего API
+	Auditor        audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён
 }
 
 // NewRouterParams формирует RouterParams из конфигурации, сервиса, аудитора и логгера.
 func NewRouterParams(cfg config.ApplicationConfig, svc Shortener, auditor audit.Notifier, log *zap.Logger) RouterParams {
 	return RouterParams{
-		Service:       svc,
-		Logger:        log,
-		BaseURL:       cfg.TargetBaseURL,
-		UserCookie:    NewUserCookieParams(cfg),
-		TrustedSubnet: cfg.TrustedSubnetNet,
-		Auditor:       auditor,
+		Service:        svc,
+		Logger:         log,
+		BaseURL:        cfg.TargetBaseURL,
+		UserCookie:     NewUserCookieParams(cfg),
+		TrustedProxies: cfg.TrustedProxiesNets,
+		TrustedSubnet:  cfg.TrustedSubnetNet,
+		Auditor:        auditor,
 	}
 }
-
-type contextKey string
-
-// userIDKey — ключ, под которым ID пользователя хранится в контексте запроса.
-const userIDKey contextKey = "user_id"
 
 // Router — HTTP-роутер сервиса: chi-маршруты, middleware и хендлеры.
 // Реализует http.Handler; конфигурируется через RouterParams.
@@ -243,12 +239,13 @@ func NewRouter(params RouterParams) *Router {
 		})
 	})
 
-	// Внутренний API: доступ ограничен доверенной подсетью (заголовок X-Real-IP);
-	// незаданная подсеть закрывает эндпоинт для любого запроса (fail-closed).
-	// Cookie-аутентификация здесь не применяется: эндпоинт защищён подсетью,
-	// а не пользовательским идентификатором.
+	// Внутренний API: доступ ограничен двумя барьерами — запрос должен
+	// прийти от доверенного прокси (RemoteAddr из списка TrustedProxies),
+	// а клиентский IP из заголовка X-Real-IP — попасть в доверенную
+	// подсеть. Cookie-аутентификация здесь не применяется: эндпоинт защищён
+	// барьерами, а не пользовательским идентификатором.
 	cr.Route("/api/internal", func(r chi.Router) {
-		r.Use(TrustedSubnetMiddleware(mux.log, params.TrustedSubnet))
+		r.Use(TrustedSubnetMiddleware(mux.log, params.TrustedProxies, params.TrustedSubnet))
 		r.Use(func(next http.Handler) http.Handler {
 			return responseContentTypeMiddleware(next, AppJSON)
 		})
@@ -264,31 +261,6 @@ func NewRouter(params RouterParams) *Router {
 	cr.MethodNotAllowed(badRequestWithMethodNotAllowed)
 
 	return mux
-}
-
-// getUserIDFromContext извлекает ID пользователя из контекста запроса.
-// Возвращает ID и nil при успехе, или пустую строку и ошибку, если ключ не найден.
-func getUserIDFromContext(ctx context.Context) (string, error) {
-	val, ok := ctx.Value(userIDKey).(string)
-	if !ok {
-		return "", fmt.Errorf("ID пользователя не найден в контексте")
-	}
-	return val, nil
-}
-
-// notifyAudit формирует событие аудита и отправляет его во все доступные
-// приёмники (паттерн «Наблюдатель»). Вызывается хендлерами после успешной
-// обработки запроса. Если аудит не настроен (auditor == nil), метод ничего не делает.
-func (rt *Router) notifyAudit(action, userID, url string) {
-	if rt.auditor == nil {
-		return
-	}
-	rt.auditor.Notify(audit.AuditEvent{
-		TS:     time.Now().Unix(),
-		Action: action,
-		UserID: userID,
-		URL:    url,
-	})
 }
 
 // pingDB обрабатывает GET /ping: проверяет доступность хранилища.
@@ -327,7 +299,7 @@ func (rt *Router) resolveShortURL(w http.ResponseWriter, r *http.Request) {
 		// user_id не заполняется: GET /{token} не проходит через CookieMiddleware,
 		// и надёжно определить пользователя в этом запросе нельзя
 		// (событие предусматривает пустой идентификатор — «если есть»).
-		rt.notifyAudit(audit.ActionFollow, "", url)
+		audit.Emit(rt.auditor, audit.ActionFollow, "", url)
 
 		http.Redirect(w, r, url, http.StatusTemporaryRedirect)
 		return
@@ -354,9 +326,9 @@ func (rt *Router) resolveShortURL(w http.ResponseWriter, r *http.Request) {
 // shortenLongURLForText обрабатывает POST "/": сокращение одной ссылки,
 // переданной текстом в теле запроса.
 func (rt *Router) shortenLongURLForText(w http.ResponseWriter, r *http.Request) {
-	userID, err := getUserIDFromContext(r.Context())
-	if err != nil {
-		rt.log.Debug("ошибка чтения контекста запроса", zap.Error(err))
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		rt.log.Debug("ID пользователя не найден в контексте")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
@@ -406,15 +378,15 @@ func (rt *Router) shortenLongURLForText(w http.ResponseWriter, r *http.Request) 
 	// Аудит: запрос обработан успешно — отправляем shorten-событие с оригинальным URL.
 	// Успешной считается и обработка с ответом 409 Conflict: ссылка зарегистрирована,
 	// клиент получил короткий URL.
-	rt.notifyAudit(audit.ActionShorten, userID, body)
+	audit.Emit(rt.auditor, audit.ActionShorten, userID, body)
 }
 
 // shortenLongURLForJSON обрабатывает POST /api/shorten: сокращение
 // одной ссылки из JSON-тела запроса.
 func (rt *Router) shortenLongURLForJSON(w http.ResponseWriter, r *http.Request) {
-	userID, err := getUserIDFromContext(r.Context())
-	if err != nil {
-		rt.log.Debug("ошибка чтения контекста запроса", zap.Error(err))
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		rt.log.Debug("ID пользователя не найден в контексте")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
@@ -479,15 +451,15 @@ func (rt *Router) shortenLongURLForJSON(w http.ResponseWriter, r *http.Request) 
 	// Аудит: запрос обработан успешно — отправляем shorten-событие с оригинальным URL.
 	// Успешной считается и обработка с ответом 409 Conflict: ссылка зарегистрирована,
 	// клиент получил короткий URL.
-	rt.notifyAudit(audit.ActionShorten, userID, req.URL)
+	audit.Emit(rt.auditor, audit.ActionShorten, userID, req.URL)
 }
 
 // shortenBatch обрабатывает POST /api/shorten/batch: пакетное сокращение
 // ссылок из JSON-тела запроса.
 func (rt *Router) shortenBatch(w http.ResponseWriter, r *http.Request) {
-	userID, err := getUserIDFromContext(r.Context())
-	if err != nil {
-		rt.log.Debug("ошибка чтения контекста запроса", zap.Error(err))
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		rt.log.Debug("ID пользователя не найден в контексте")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
@@ -566,9 +538,9 @@ func setBaseForShortenBatch(baseURL string, batch model.BatchShortenRes) {
 // getUserURLs обрабатывает GET /api/user/urls: список сокращённых
 // ссылок пользователя.
 func (rt *Router) getUserURLs(w http.ResponseWriter, r *http.Request) {
-	userID, err := getUserIDFromContext(r.Context())
-	if err != nil {
-		rt.log.Debug("ошибка чтения контекста запроса", zap.Error(err))
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		rt.log.Debug("ID пользователя не найден в контексте")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
@@ -622,9 +594,9 @@ func setBaseForUserURLs(baseURL string, res model.UserURLsRes) {
 // markUserURLsDeleted обрабатывает DELETE /api/user/urls: постановка
 // токенов пользователя в очередь на удаление.
 func (rt *Router) markUserURLsDeleted(w http.ResponseWriter, r *http.Request) {
-	userID, err := getUserIDFromContext(r.Context())
-	if err != nil {
-		rt.log.Debug("ошибка чтения контекста запроса", zap.Error(err))
+	userID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		rt.log.Debug("ID пользователя не найден в контексте")
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
@@ -681,8 +653,9 @@ func (rt *Router) validateTokensToBeDeleted(batch model.TokensToMarkDeleted) err
 
 // stats обрабатывает GET /api/internal/stats: суммарная статистика
 // сервиса — число активных сокращённых URL (мягко удалённые не
-// считаются) и число пользователей. Доступ ограничен доверенной
-// подсетью (TrustedSubnetMiddleware).
+// считаются) и число пользователей. Доступ ограничен двумя барьерами:
+// источник запроса — из списка доверенных прокси, клиентский IP из
+// заголовка — из доверенной подсети (TrustedSubnetMiddleware).
 func (rt *Router) stats(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), procTimeout)
 	defer cancel()

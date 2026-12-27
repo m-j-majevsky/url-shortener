@@ -1,11 +1,12 @@
 // Package main собирает конфигурацию сервиса, выбирает хранилище,
-// прогоняет миграции и запускает HTTP-сервер с логгером, аудитом
-// и маршрутизацией. Остановка — по сигналам завершения: приём новых
-// запросов прекращается немедленно, все принятые дожидаются до конца
-// без ограничения по времени, затем сохраняется состояние и закрываются
-// ресурсы. Повторный сигнал на любом шаге остановки — аварийный выход
-// (см. startEmergencyExit); дедлайн остаётся только на доставку
-// событий аудита.
+// прогоняет миграции и запускает HTTP- и gRPC-серверы (оба над одним
+// экземпляром сервиса) с логгером, аудитом и маршрутизацией.
+// Остановка — по сигналам завершения или по сбою уже работающего транспорта:
+// приём новых запросов прекращается немедленно, все принятые дожидаются до
+// конца без ограничения по времени, затем сохраняется состояние и закрываются
+// ресурсы. Повторный сигнал на любом шаге
+// остановки — аварийный выход (см. startEmergencyExit); дедлайн остаётся
+// только на доставку событий аудита.
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	_ "net/http/pprof" // pprof-эндпоинты для профилирования (включается PPROF_ADDR)
 	"os"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/m-j-majevsky/url-shortener/internal/audit"
 	"github.com/m-j-majevsky/url-shortener/internal/config"
+	grpcapi "github.com/m-j-majevsky/url-shortener/internal/grpc"
 	"github.com/m-j-majevsky/url-shortener/internal/handler"
 	"github.com/m-j-majevsky/url-shortener/internal/logger"
 	"github.com/m-j-majevsky/url-shortener/internal/repository"
@@ -34,6 +37,9 @@ import (
 	"github.com/m-j-majevsky/url-shortener/migrations"
 
 	"go.uber.org/zap"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // buildVersion, buildDate и buildCommit — сборочная информация бинарника.
@@ -86,6 +92,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Код выхода задаётся по ходу main (сбой транспорта — 1) и применяется
+	// последним: defer зарегистрирован раньше всех остальных, LIFO запускает
+	// его после сохранения состояния, снятия локов и закрытия ресурсов —
+	// см. applyExitCode.
+	exitCode := 0
+	defer applyExitCode(&exitCode)
 	// Sync() в defer: flush буферов при завершении; ошибка
 	// (например, на не-tty stdout) не влияет на корректность работы — осознанный игнор.
 	defer func() { _ = parentLogger.Sync() }()
@@ -94,6 +106,7 @@ func main() {
 	mainLogger := parentLogger.With(zap.String(component, "main"))
 	serverLogger := parentLogger.With(zap.String(component, "server"))
 	handlerLogger := parentLogger.With(zap.String(component, "handler"))
+	grpcLogger := parentLogger.With(zap.String(component, "grpc"))
 	serviceLogger := parentLogger.With(zap.String(component, "service"))
 	auditLogger := parentLogger.With(zap.String(component, "audit"))
 
@@ -229,16 +242,49 @@ func main() {
 		defer saveStateDeferred(mainLogger, localStorage, cfg.FileStoragePath)
 	}
 
-	// Доверенная подсеть внутреннего API:
-	// при старте фиксируем её состояние в логе.
-	if cfg.TrustedSubnetNet != nil {
-		mainLogger.Info("доверенная подсеть внутреннего API задана",
+	// Доверенный транспорт внутреннего API: два барьера — RemoteAddr
+	// против списка прокси (TRUSTED_PROXIES) и X-Real-IP против подсети
+	// (TRUSTED_SUBNET). Конфиг гарантирует задание параметров только
+	// парой (частичная настройка — ошибка запуска).
+	if len(cfg.TrustedProxiesNets) > 0 && cfg.TrustedSubnetNet != nil {
+		mainLogger.Info("доверенный транспорт внутреннего API задан",
+			zap.String("trusted_proxies", cfg.TrustedProxies),
 			zap.String("trusted_subnet", cfg.TrustedSubnet))
 	} else {
-		mainLogger.Info("доверенная подсеть не задана — эндпоинт /api/internal/stats закрыт для всех запросов")
+		mainLogger.Info("доверенный транспорт внутреннего API не задан — эндпоинт /api/internal/stats закрыт для всех запросов")
 	}
 
-	svc, router, err := makeServiceAndRouter(handlerLogger, svcConfig, cfg, auditor)
+	// TLS-конфигурации собираются только при включённом HTTPS: флаг -s /
+	// ENABLE_HTTPS. Ошибка сборки (адрес без порта, сбой генерации ключа)
+	// фатальна — без валидного сертификата сервер в TLS-режиме запускать нельзя.
+	// Сертификаты генерируются отдельно для HTTP и для gRPC: порт в сертификат
+	// не входит, но SAN-наборы у двух адресов могут отличаться.
+	var tlsConfig, grpcTLSConfig *tls.Config
+	if cfg.EnableHTTPS {
+		var err error
+		tlsConfig, err = buildTLSConfig(cfg.ServerRunAddress, mainLogger)
+		if err != nil {
+			mainLogger.Fatal("не удалось собрать TLS-конфигурацию",
+				zap.String("event", "building TLS config"),
+				zap.Error(err))
+		}
+		grpcTLSConfig, err = buildTLSConfig(cfg.GRPCAddress, mainLogger)
+		if err != nil {
+			mainLogger.Fatal("не удалось собрать TLS-конфигурацию gRPC-сервера",
+				zap.String("event", "building TLS config"),
+				zap.Error(err))
+		}
+	}
+
+	// gRPC-опции: TLS-транспорт при включённом HTTPS. credentials.NewTLS
+	// клонирует конфигурацию и гарантирует ALPN "h2" в NextProtos —
+	// обязательное условие работы gRPC (поверх HTTP/2).
+	var grpcOpts []grpc.ServerOption
+	if grpcTLSConfig != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(grpcTLSConfig)))
+	}
+
+	svc, router, grpcServer, err := makeServiceAndServers(handlerLogger, grpcLogger, svcConfig, cfg, auditor, grpcOpts...)
 	if err != nil {
 		mainLogger.Fatal(err.Error(), zap.String("event", "initializing service"))
 	}
@@ -251,20 +297,6 @@ func main() {
 		defer backgroundWg.Done()
 		svc.StartItemsDeletionProcessor(ctx)
 	}()
-
-	// TLS-конфигурация собирается только при включённом HTTPS: флаг -s /
-	// ENABLE_HTTPS. Ошибка сборки (адрес без порта, сбой генерации ключа)
-	// фатальна — без валидного сертификата сервер в TLS-режиме запускать нельзя.
-	var tlsConfig *tls.Config
-	if cfg.EnableHTTPS {
-		var err error
-		tlsConfig, err = buildTLSConfig(cfg.ServerRunAddress, mainLogger)
-		if err != nil {
-			mainLogger.Fatal("не удалось собрать TLS-конфигурацию",
-				zap.String("event", "building TLS config"),
-				zap.Error(err))
-		}
-	}
 
 	// Создаем сервер явно, поскольку ссылку на него придется использовать для shutdown'а по сигналу от ОС
 	server := &http.Server{
@@ -281,58 +313,178 @@ func main() {
 	}
 	server.ErrorLog = serverErrorLog
 
-	// Сам сервер запускаем фоном; ошибка запуска (например, занятый порт) отправляется
-	// в канал, из которого её читает main, — иначе ошибка терялась бы в горутине:
-	// сервис оставался бы живым, но не отвечающим на запросы.
+	// Bind-фаза: оба слушателя открываются до старта серверов. Занятый порт
+	// или другая ошибка привязки упадёт здесь до того, как хотя бы один
+	// транспорт примет запрос.
+	httpListener, grpcListener, err := bindTransportListeners(cfg.ServerRunAddress, cfg.GRPCAddress)
+	if err != nil {
+		mainLogger.Fatal(err.Error(), zap.String("event", "binding transport listeners"))
+	}
+
+	// Старт-логи после бинда: к моменту печати оба адреса реально заняты
+	// процессом.
 	serverLogger.Info("сервис запущен", zap.String("address", server.Addr),
 		zap.String("event", "starting server"),
 		zap.Bool("https", cfg.EnableHTTPS))
-	errCh := make(chan error, 1)
+	grpcLogger.Info("gRPC-сервер запущен", zap.String("address", grpcListener.Addr().String()),
+		zap.String("event", "starting gRPC server"),
+		zap.Bool("https", cfg.EnableHTTPS))
+
+	// Сбои уже работающих серверов (ошибка accept-loop, закрытие листнера)
+	// отправляются в общий канал, из которого их читает main.
+	// Ошибки привязки в этот путь не попадают — bind-фаза выше упала бы
+	// до старта серверов.
+	errCh := make(chan serverFailure, 2)
 	go func() {
+		var err error
 		if server.TLSConfig != nil {
-			errCh <- server.ListenAndServeTLS("", "")
+			err = server.ServeTLS(httpListener, "", "")
 		} else {
-			errCh <- server.ListenAndServe()
+			err = server.Serve(httpListener)
+		}
+		// HTTP-горутина отправляет всегда: Serve после Shutdown возвращает
+		// ErrServerClosed, буфер канала не даёт горутине зависнуть до конца
+		// процесса. Select в waitTransportStop к этому моменту уже разрешён.
+		errCh <- serverFailure{source: "running HTTP server", err: err}
+	}()
+	go func() {
+		// После GracefulStop метод Serve возвращает nil — это не сбой,
+		// поэтому отправляем только реальную ошибку.
+		if err := grpcServer.Serve(grpcListener); err != nil {
+			errCh <- serverFailure{source: "running gRPC server", err: err}
 		}
 	}()
 
-	// Блокируем main, пока не придёт сигнал или ошибка запуска сервера
-	select {
-	case <-ctx.Done():
-		// Обычный путь: сигнал завершения — переходим к graceful shutdown
-	case err := <-errCh:
-		// ErrServerClosed сюда дойти не может: Shutdown ещё не вызывался.
-		// log.Fatal завершает процесс немедленно, минуя defers; это допустимо:
-		// сервер не начал работу, состояние не изменялось, сохранять нечего.
-		serverLogger.Fatal(err.Error(), zap.String("event", "starting HTTP server"))
-	}
+	// Блокируем main, пока не придёт сигнал или сбой одного из работающих
+	// серверов. Обе причины ведут в один путь штатной остановки; различаются
+	// текст лога, event и код выхода.
+	event := waitTransportStop(ctx, errCh, &exitCode, serverLogger)
 
-	// Инициируем graceful shutdown: прекращаем приём новых запросов и ждём
-	// завершения всех уже принятых без ограничения по времени. Подробности
-	// семантики (предупреждение о затянувшемся ожидании) — в док-комментарии
-	// runGracefulShutdown.
-	event := zap.String("event", "shutdown on signal")
-	serverLogger.Info("получен сигнал завершения", zap.String("cause", context.Cause(ctx).Error()), event)
-
-	// Аварийный выход по повторному сигналу. Включается после первого сигнала
-	// и действует до конца работы процесса: повторный сигнал прерывает любую
-	// фазу остановки — ожидание Shutdown, дрейн очереди удалений, дрейн
-	// аудита, а также фазу defer (сохранение состояния, снятие локов, закрытие
-	// пула). Регистрация снимается только смертью процесса (см.
-	// startEmergencyExit): defer-регистрация невозможна до первого сигнала,
-	// а значит любой отложенный signal.Stop снимал бы защиту раньше, чем
-	// заканчивается сохранение состояния.
+	// Аварийный выход по повторному сигналу: в ветке сбоя остановка уже
+	// началась, поэтому первый пришедший сигнал — «повторный».
 	startEmergencyExit(mainLogger, event)
 
-	runGracefulShutdown(server, serverLogger, shutdownWaitWarn, event)
+	// Единый путь штатной остановки: параллельная остановка обоих серверов,
+	// закрытие очереди удалений, дрейн процессора, доставка аудита.
+	shutdown := shutdownStage{
+		mainLogger:     mainLogger,
+		serverLogger:   serverLogger,
+		grpcLogger:     grpcLogger,
+		server:         server,
+		grpcServer:     grpcServer,
+		svc:            svc,
+		backgroundWg:   &backgroundWg,
+		auditor:        auditor,
+		auditObservers: auditObservers,
+	}
+	shutdown.run(event)
+}
+
+// serverFailure — сбой одного из транспортных серверов, доставляется в общий
+// канал: main атрибутирует источник в логе и переводит сервис в штатную
+// остановку (см. waitTransportStop).
+type serverFailure struct {
+	source string
+	err    error
+}
+
+// bindTransportListeners открывает оба транспортных слушателя до старта
+// серверов. HTTP-порт биндится первым. При неудаче второго бинда первый
+// слушатель закрывается — пара не оставляется полуоткрытой.
+func bindTransportListeners(httpAddr, grpcAddr string) (httpListener, grpcListener net.Listener, err error) {
+	httpListener, err = net.Listen("tcp", httpAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("HTTP-адрес %s: %w", httpAddr, err)
+	}
+	grpcListener, err = net.Listen("tcp", grpcAddr)
+	if err != nil {
+		// Ошибка Close не изменит исход — осознанный игнор.
+		_ = httpListener.Close()
+		return nil, nil, fmt.Errorf("gRPC-адрес %s: %w", grpcAddr, err)
+	}
+	return httpListener, grpcListener, nil
+}
+
+// waitTransportStop — фаза ожидания штатной остановки: блокируется до первого
+// из двух событий — сигнала ОС (отмена ctx) или сбоя уже работающего
+// транспорта (сообщение в errCh). Обе причины ведут в один путь остановки;
+// различаются текст лога, event и код выхода: сбой задаёт *exitCode = 1,
+// применяемый последним deferred-хелпером (applyExitCode) — процесс
+// завершается аварийно, но только после штатной остановки и всех defers.
+// Возвращаемое event маркирует всю последующую остановку одной причиной.
+func waitTransportStop(ctx context.Context, errCh <-chan serverFailure, exitCode *int, serverLogger *zap.Logger) zap.Field {
+	event := zap.String("event", "shutdown on signal")
+	select {
+	case <-ctx.Done():
+		// Обычный путь: сигнал завершения; ctx здесь гарантированно отменён.
+		serverLogger.Info("получен сигнал завершения",
+			zap.String("cause", context.Cause(ctx).Error()), event)
+	case sf := <-errCh:
+		// Ветка сбоя: ctx не отменён, причина берётся из serverFailure.
+		event = zap.String("event", "shutdown on transport failure")
+		*exitCode = 1
+		serverLogger.Error("транспорт завершился с ошибкой — переход к штатной остановке",
+			zap.String("cause", sf.err.Error()),
+			zap.String("source", sf.source), event)
+	}
+	return event
+}
+
+// applyExitCode применяет аварийный код выхода — регистрируется defer'ом
+// в начале main, чтобы сработать последним (LIFO): уже после сохранения
+// состояния, снятия локов и закрытия ресурсов. Вызывается только при
+// ненулевом коде: обычное завершение по сигналу проходит с кодом 0 без
+// os.Exit. Обёртка над os.Exit существует ради правила exitinmain
+// статического анализатора (см. cmd/staticlint): прямой os.Exit внутри
+// func main запрещён, а вызов из обычной функции пакета — нет.
+func applyExitCode(code *int) {
+	if *code != 0 {
+		os.Exit(*code)
+	}
+}
+
+// shutdownStage — зависимости единого пути штатной остановки. Собирается
+// в main после успешного запуска и вызывается один раз — по первому из
+// событий (сигнал или сбой транспорта), см. waitTransportStop.
+type shutdownStage struct {
+	mainLogger     *zap.Logger
+	serverLogger   *zap.Logger
+	grpcLogger     *zap.Logger
+	server         *http.Server
+	grpcServer     *grpc.Server
+	svc            *service.Shortener
+	backgroundWg   *sync.WaitGroup
+	auditor        *audit.Broadcaster
+	auditObservers []audit.Observer
+}
+
+// run выполняет единый путь штатной остановки: параллельную остановку обоих
+// транспортов, закрытие очереди удалений и дрейн процессора, доставку аудита
+// с дедлайном и закрытие приёмников. Порядок не зависит от причины остановки.
+func (s *shutdownStage) run(event zap.Field) {
+	// Останавливаем оба сервера параллельно: HTTP и gRPC независимы, ожидание
+	// по очереди только удлинило бы остановку. Оба дожидаются завершения всех
+	// принятых запросов/RPC без дедлайна (см. комментарии runGracefulShutdown
+	// и stopGRPCServer).
+	var serversStopped sync.WaitGroup
+	serversStopped.Add(2)
+	go func() {
+		defer serversStopped.Done()
+		runGracefulShutdown(s.server, s.serverLogger, shutdownWaitWarn, event)
+	}()
+	go func() {
+		defer serversStopped.Done()
+		stopGRPCServer(s.grpcServer, s.grpcLogger, shutdownWaitWarn, event)
+	}()
+	serversStopped.Wait()
 
 	// Закрываем канал для мягкой остановки глобального процесса канализации и обработки
 	// запросов на удаление записей (DELETE /api/user/urls)
-	svc.StopItemsDeletionProcessor()
-	mainLogger.Info("входной канал очереди обработчика удалений закрыт", event)
+	s.svc.StopItemsDeletionProcessor()
+	s.mainLogger.Info("входной канал очереди обработчика удалений закрыт", event)
 
 	// Дожидаемся окончания обработки данных в канале, их сохранения или логирования ошибки
-	backgroundWg.Wait()
+	s.backgroundWg.Wait()
 
 	// Дожидаемся доставки всех отправленных событий аудита с дедлайном, затем
 	// закрываем приёмники (файловый приёмник держит открытый файл, его нужно закрыть).
@@ -340,27 +492,28 @@ func main() {
 	// сервиса на очередь накопившихся событий, умноженную на таймаут одной отправки.
 	auditDone := make(chan struct{})
 	go func() {
-		auditor.Close()
+		s.auditor.Close()
 		close(auditDone)
 	}()
 
 	select {
 	case <-auditDone:
-		closeAuditSinks(mainLogger, auditObservers)
+		closeAuditSinks(s.mainLogger, s.auditObservers)
 	case <-time.After(auditCloseTimeout):
 		// Дедлайн истёк: приёмники сознательно не закрываем — воркеры аудита ещё
 		// могут отправлять события, и закрытие файла посреди записи дало бы ошибки.
 		// Оставшаяся горутина завершится вместе с процессом.
-		mainLogger.Error("истекло время ожидания доставки аудита, приёмники аудита не закрыты",
+		s.mainLogger.Error("истекло время ожидания доставки аудита, приёмники аудита не закрыты",
 			zap.Duration("timeout", auditCloseTimeout), event)
 	}
 
-	mainLogger.Info("сервис остановлен", zap.String("event", "shutdown complete"))
+	s.mainLogger.Info("сервис остановлен", zap.String("event", "shutdown complete"))
 }
 
 // runGracefulShutdown инициирует мягкую остановку HTTP-сервера и дожидается
-// её завершения (предполагается вызов после получения первого сигнала и
-// включения аварийного выхода — см. startEmergencyExit).
+// её завершения (предполагается вызов после начала штатной остановки — сигнал
+// ОС или сбой транспорта, см. waitTransportStop — и включения аварийного
+// выхода — см. startEmergencyExit).
 //
 // server.Shutdown немедленно прекращает приём новых запросов и ждёт завершения
 // всех уже принятых. Дедлайн сознательно не ставится: прерывание по таймауту
@@ -398,6 +551,37 @@ func runGracefulShutdown(server *http.Server, logger *zap.Logger, warnAfter time
 	}
 }
 
+// stopGRPCServer инициирует мягкую остановку gRPC-сервера и дожидается её
+// завершения (зеркально runGracefulShutdown; выполняется параллельно с ним).
+//
+// GracefulStop прекращает приём новых вызовов и ждёт завершения всех уже
+// принятых. Дедлайн сознательно не ставится — по тем же причинам, что и у
+// HTTP-версии: прерывание по таймауту не завершает обработчики, а поздняя
+// запись могла бы не попасть в снимок состояния. Ожидание длится ровно
+// столько, сколько нужно последнему активному вызову; при затягивании
+// логируется предупреждение — это не таймаут.
+//
+// После GracefulStop метод Serve возвращает nil — это не сбой, и в общий канал
+// сбоев не отправляется (см. горутину запуска gRPC-сервера).
+func stopGRPCServer(server *grpc.Server, logger *zap.Logger, warnAfter time.Duration, event zap.Field) {
+	// Предупреждение о затянувшемся ожидании: таймер не прерывает остановку.
+	// waitDone закрывается сразу после возврата GracefulStop, чтобы горутина
+	// не оставалась жить до конца процесса.
+	waitDone := make(chan struct{})
+	go func() {
+		select {
+		case <-time.After(warnAfter):
+			logger.Warn("ожидание завершения активных RPC-вызовов затянулось, остановка продолжается",
+				zap.Duration("warn_after", warnAfter), event)
+		case <-waitDone:
+		}
+	}()
+
+	server.GracefulStop()
+	close(waitDone)
+	logger.Info("gRPC-сервер остановлен корректно", event)
+}
+
 // startEmergencyExit включает аварийный выход по повторному сигналу
 // завершения (SIGINT/SIGTERM/SIGQUIT): logger.Fatal завершает процесс
 // с кодом 1. Прямой os.Exit не используется — правило exitinmain статического
@@ -410,14 +594,16 @@ func runGracefulShutdown(server *http.Server, logger *zap.Logger, warnAfter time
 // в удалённом режиме целостность БД гарантируется транзакциями, а
 // session-level advisory lock снимается разрывом коннекта.
 //
-// Функция предполагается к вызову после получения первого сигнала: сигнал
-// доставляется во все зарегистрированные каналы, и заранее подписанный канал
-// принял бы первый же сигнал — graceful shutdown не начался бы вовсе.
-// Регистрация после получения первого сигнала оставляет каналу только
-// последующие доставки. Принимаемая гонка: сигнал, пришедший в микроокно
-// между срабатыванием основного канала и регистрацией аварийного, попадает
-// в уже сработавший канал NotifyContext и теряется без аварийного выхода;
-// окно микроскопическое — считаем это приемлемым.
+// Функция предполагается к вызову после начала штатной остановки — по первому
+// сигналу или по зафиксированному сбою транспорта (см. waitTransportStop):
+// сигнал доставляется во все зарегистрированные каналы, и заранее подписанный
+// канал принял бы первый же сигнал — graceful shutdown не начался бы вовсе.
+// В ветке сбоя NotifyContext ещё активен, но его канал к моменту вызова уже
+// не читается — основной select разрешён. Регистрация после начала остановки
+// оставляет каналу только последующие доставки. Принимаемая гонка: сигнал,
+// пришедший в микроокно между срабатыванием основного канала и регистрацией
+// аварийного, попадает в уже сработавший канал NotifyContext и теряется без
+// аварийного выхода; окно микроскопическое — считаем это приемлемым.
 //
 // signal.Stop сознательно не вызывается: защита должна действовать до самого
 // конца работы процесса, включая фазу defer (сохранение состояния, снятие
@@ -554,17 +740,27 @@ func releaseFileLock(log *zap.Logger, f *os.File) {
 	}
 }
 
-func makeServiceAndRouter(log *zap.Logger, svcConfig service.ShortenerConfig, cfg config.ApplicationConfig, auditor audit.Notifier) (*service.Shortener, http.Handler, error) {
+// makeServiceAndServers создаёт единственный экземпляр сервиса и оба его
+// транспортных фасада: HTTP-роутер и gRPC-сервер. Оба работают над одним
+// сервисом — одно хранилище, один аудит, общие правила обработки.
+func makeServiceAndServers(handlerLog, grpcLog *zap.Logger, svcConfig service.ShortenerConfig, cfg config.ApplicationConfig, auditor audit.Notifier, grpcOpts ...grpc.ServerOption) (*service.Shortener, http.Handler, *grpc.Server, error) {
 	svc, err := service.NewShortener(svcConfig)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Роутер принимает сервис через композитный интерфейс handler.Shortener,
 	// включающий все мелкие интерфейсы.
-	rt := handler.NewRouter(handler.NewRouterParams(cfg, svc, auditor, log))
+	rt := handler.NewRouter(handler.NewRouterParams(cfg, svc, auditor, handlerLog))
 
-	return svc, rt, nil
+	// gRPC-фасад собирается из тех же деталей: хендлер получает сервис через
+	// композитный интерфейс grpcapi.Shortener, сервер — через NewServerParams
+	// (там же параметры перехватчика аутентификации). Дополнительные опции
+	// (TLS) передаёт main через grpcOpts.
+	grpcHandler := grpcapi.NewShortenerServer(grpcapi.NewShortenerServerParams(cfg, svc, auditor, grpcLog))
+	grpcSrv := grpcapi.NewServer(grpcapi.NewServerParams(cfg, grpcHandler, svc, grpcLog), grpcOpts...)
+
+	return svc, rt, grpcSrv, nil
 }
 
 // closeAuditSinks закрывает приёмники аудита, требующие освобождения ресурсов

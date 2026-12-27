@@ -2,9 +2,10 @@ package config
 
 // Тесты слоя конфигурации: четырёхслойный приоритет источников (дефолты <
 // файл конфигурации < флаги < переменные окружения), определение пути к
-// файлу (-c / -config / CONFIG), строгий разбор файла, доверенную подсеть
-// (TRUSTED_SUBNET: приоритеты источников, разбор CIDR, fail-closed при
-// пустом значении) и поведение справки -h.
+// файлу (-c / -config / CONFIG), строгий разбор файла, доверенный
+// транспорт (TRUSTED_SUBNET: приоритеты источников, разбор CIDR, fail-closed
+// при пустом значении; TRUSTED_PROXIES: разбор списка IP/CIDR; инвариант
+// пары — оба параметра задаются только вместе) и поведение справки -h.
 //
 // readApplicationConfig создаёт собственные flag.FlagSet и принимает
 // аргументы параметром, поэтому подменять flag.CommandLine и os.Args
@@ -40,6 +41,7 @@ import (
 var configEnvKeys = []string{
 	"CONFIG",
 	"SERVER_ADDRESS",
+	"GRPC_ADDRESS",
 	"BASE_URL",
 	"LOG_LEVEL",
 	"FILE_STORAGE_PATH",
@@ -51,6 +53,7 @@ var configEnvKeys = []string{
 	"DEAD_LETTER_FILE",
 	"SIGNING_KEY",
 	"TRUSTED_SUBNET",
+	"TRUSTED_PROXIES",
 }
 
 // neutralizeEnv очищает все переменные окружения, читаемые слоем конфигурации.
@@ -78,6 +81,7 @@ func defaultWant() ApplicationConfig {
 	return ApplicationConfig{
 		LogLevel:          "info",
 		ServerRunAddress:  ":8080",
+		GRPCAddress:       ":32000",
 		TargetBaseURL:     "http://localhost:8080",
 		CookieUserIDName:  "user_id_jwt",
 		EnableHTTPS:       false,
@@ -170,6 +174,39 @@ func TestFileAgainstFlagAndEnv(t *testing.T) {
 				w.ServerRunAddress = ":9091"
 				w.TargetBaseURL = "http://env.example"
 				w.EnableHTTPS = true
+			}),
+		},
+		{
+			name:     "grpc_address из файла",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9300"
+			}),
+		},
+		{
+			name:     "флаг -g перекрывает файл",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			args:     []string{"-g", ":9400"},
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9400"
+			}),
+		},
+		{
+			name:     "env GRPC_ADDRESS перекрывает файл и флаг",
+			fileJSON: `{"server_address": ":9000", "base_url": "http://file.example", "enable_https": true, "grpc_address": ":9300"}`,
+			args:     []string{"-g", ":9400"},
+			env:      map[string]string{"GRPC_ADDRESS": ":9500"},
+			want: wantCfg(func(w *ApplicationConfig) {
+				w.ServerRunAddress = ":9000"
+				w.TargetBaseURL = "http://file.example"
+				w.EnableHTTPS = true
+				w.GRPCAddress = ":9500"
 			}),
 		},
 		{
@@ -498,6 +535,97 @@ func TestTrustedSubnetSources(t *testing.T) {
 	}
 }
 
+// TestTrustedProxiesSources — приоритеты источников и разбор списка
+// доверенных прокси (TRUSTED_PROXIES): одиночный IP разбирается в сеть /32
+// (нормализация To4/To16), пустые элементы списка пропускаются, строка из
+// одних разделителей означает «список не задан» (TrustedProxiesNets nil,
+// исходная строка сохраняется как есть).
+func TestTrustedProxiesSources(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileJSON string
+		args     []string
+		env      map[string]string
+		want     string   // ожидаемая строка TrustedProxies
+		wantNets []string // ожидаемый разбор: строки вида "a.b.c.d/32"; пусто — списка нет
+	}{
+		{
+			name: "не задан — дефолт",
+		},
+		{
+			name:     "файл",
+			fileJSON: `{"trusted_proxies": "10.0.0.1,192.168.0.0/16"}`,
+			want:     "10.0.0.1,192.168.0.0/16",
+			wantNets: []string{"10.0.0.1/32", "192.168.0.0/16"},
+		},
+		{
+			name:     "флаг перекрывает файл",
+			fileJSON: `{"trusted_proxies": "10.0.0.1,192.168.0.0/16"}`,
+			args:     []string{"-p", "10.0.0.2"},
+			want:     "10.0.0.2",
+			wantNets: []string{"10.0.0.2/32"},
+		},
+		{
+			name:     "env перекрывает файл и флаг",
+			fileJSON: `{"trusted_proxies": "10.0.0.1,192.168.0.0/16"}`,
+			args:     []string{"-p", "10.0.0.2"},
+			env:      map[string]string{"TRUSTED_PROXIES": "2001:db8::1"},
+			want:     "2001:db8::1",
+			wantNets: []string{"2001:db8::1/128"},
+		},
+		{
+			name:     "пустая env не затирает значение файла",
+			fileJSON: `{"trusted_proxies": "10.0.0.1,192.168.0.0/16"}`,
+			env:      map[string]string{"TRUSTED_PROXIES": ""},
+			want:     "10.0.0.1,192.168.0.0/16",
+			wantNets: []string{"10.0.0.1/32", "192.168.0.0/16"},
+		},
+		{
+			name:     "явно пустое значение в файле — список не задан",
+			fileJSON: `{"trusted_proxies": ""}`,
+		},
+		{
+			name:     "строка из одних запятых — список не задан",
+			fileJSON: `{"trusted_proxies": ",,,"}`,
+			want:     ",,,",
+		},
+		{
+			name:     "пробелы вокруг элементов обрезаются",
+			fileJSON: `{"trusted_proxies": " 10.0.0.1 , 192.168.0.0/16 "}`,
+			want:     " 10.0.0.1 , 192.168.0.0/16 ",
+			wantNets: []string{"10.0.0.1/32", "192.168.0.0/16"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			neutralizeEnv(t)
+
+			var args []string
+			if tt.fileJSON != "" {
+				path := writeConfigFile(t, tt.fileJSON)
+				args = append(args, "-c", path)
+			}
+			args = append(args, tt.args...)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			cfg, err := readApplicationConfig(args)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.TrustedProxies)
+			if len(tt.wantNets) == 0 {
+				assert.Nil(t, cfg.TrustedProxiesNets)
+				return
+			}
+			require.Len(t, cfg.TrustedProxiesNets, len(tt.wantNets))
+			for i, want := range tt.wantNets {
+				assert.Equal(t, want, cfg.TrustedProxiesNets[i].String())
+			}
+		})
+	}
+}
+
 // TestTrustedSubnetInvalid — невалидный CIDR даёт ошибку запуска со слоя
 // чтения независимо от источника значения (env, флаг, файл): разбор строки
 // единый, слой валидации конфигурации не менялся.
@@ -527,6 +655,150 @@ func TestTrustedSubnetInvalid(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "некорректное значение доверенной подсети")
 	})
+}
+
+// TestTrustedProxiesInvalid — невалидный элемент списка даёт ошибку запуска
+// со слоя чтения независимо от источника значения (env, флаг, файл): разбор
+// строки единый, слой валидации конфигурации не менялся.
+func TestTrustedProxiesInvalid(t *testing.T) {
+	t.Run("env", func(t *testing.T) {
+		neutralizeEnv(t)
+		t.Setenv("TRUSTED_PROXIES", "10.0.0.1,192.168.1.0/33")
+
+		_, err := readApplicationConfig(nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенного прокси")
+	})
+
+	t.Run("флаг", func(t *testing.T) {
+		neutralizeEnv(t)
+
+		_, err := readApplicationConfig([]string{"-p", "not-a-cidr"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенного прокси")
+	})
+
+	t.Run("файл", func(t *testing.T) {
+		neutralizeEnv(t)
+		path := writeConfigFile(t, `{"trusted_proxies": "192.168.1.0/33"}`)
+
+		_, err := readApplicationConfig([]string{"-c", path})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "некорректное значение доверенного прокси")
+	})
+}
+
+// TestTrustedPairInvariantFullStack — инвариант пары доверенного транспорта
+// через полную точку входа LoadApplicationConfig: задан ровно один из двух
+// параметров — ошибка запуска независимо от источника (env, флаг, файл);
+// оба заданы — конфигурация проходит с разобранными сетями обоих параметров.
+// Без минимально валидных обязательных параметров валидация остановилась бы
+// раньше, не дойдя до инварианта.
+func TestTrustedPairInvariantFullStack(t *testing.T) {
+	load := func(t *testing.T, fileJSON string, args []string, env map[string]string) (ApplicationConfig, error) {
+		t.Helper()
+		neutralizeEnv(t)
+		for k, v := range env {
+			t.Setenv(k, v)
+		}
+		if fileJSON != "" {
+			args = append([]string{"-c", writeConfigFile(t, fileJSON)}, args...)
+		}
+		oldArgs := os.Args
+		defer func() { os.Args = oldArgs }()
+		os.Args = append([]string{"shortener"}, args...)
+		return LoadApplicationConfig()
+	}
+
+	baseEnv := map[string]string{
+		"SERVER_ADDRESS": ":9000",
+		"GRPC_ADDRESS":   ":9300",
+		"BASE_URL":       "http://localhost:9000",
+		"LOG_LEVEL":      "info",
+		"SIGNING_KEY":    "test-signing-key",
+	}
+
+	tests := []struct {
+		name     string
+		fileJSON string
+		args     []string
+		subnet   string // env TRUSTED_SUBNET; пусто — не задана
+		proxy    string // env TRUSTED_PROXIES; пусто — не задан
+		wantSub  string // подстрока ожидаемой ошибки; пусто — ошибки нет
+	}{
+		{
+			name:    "env: только подсеть",
+			subnet:  "10.0.0.0/8",
+			wantSub: "задана доверенная подсеть",
+		},
+		{
+			name:    "env: только прокси",
+			proxy:   "127.0.0.1",
+			wantSub: "задан список доверенных прокси",
+		},
+		{
+			name:    "флаг: только подсеть",
+			args:    []string{"-t", "10.0.0.0/8"},
+			wantSub: "задана доверенная подсеть",
+		},
+		{
+			name:    "флаг: только прокси",
+			args:    []string{"-p", "127.0.0.1"},
+			wantSub: "задан список доверенных прокси",
+		},
+		{
+			name:     "файл: только подсеть",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			wantSub:  "задана доверенная подсеть",
+		},
+		{
+			name:     "файл: только прокси",
+			fileJSON: `{"trusted_proxies": "127.0.0.1"}`,
+			wantSub:  "задан список доверенных прокси",
+		},
+		{
+			name:     "оба параметра: env + файл — проходит",
+			fileJSON: `{"trusted_subnet": "10.0.0.0/8"}`,
+			proxy:    "127.0.0.1",
+		},
+		{
+			name:   "оба параметра: env — проходит",
+			subnet: "10.0.0.0/8",
+			proxy:  "127.0.0.1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := make(map[string]string, len(baseEnv)+2)
+			for k, v := range baseEnv {
+				env[k] = v
+			}
+			if tt.subnet != "" {
+				env["TRUSTED_SUBNET"] = tt.subnet
+			}
+			if tt.proxy != "" {
+				env["TRUSTED_PROXIES"] = tt.proxy
+			}
+
+			cfg, err := load(t, tt.fileJSON, tt.args, env)
+			if tt.wantSub != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantSub)
+				return
+			}
+			require.NoError(t, err)
+			_, wantSubnet, err := net.ParseCIDR("10.0.0.0/8")
+			require.NoError(t, err)
+			_, wantProxy, err := net.ParseCIDR("127.0.0.1/32")
+			require.NoError(t, err)
+			assert.Equal(t, "10.0.0.0/8", cfg.TrustedSubnet)
+			assert.Equal(t, wantSubnet.String(), cfg.TrustedSubnetNet.String())
+			assert.Equal(t, "127.0.0.1", cfg.TrustedProxies)
+			require.Len(t, cfg.TrustedProxiesNets, 1)
+			assert.Equal(t, wantProxy.String(), cfg.TrustedProxiesNets[0].String())
+		})
+	}
 }
 
 // TestHelpAsFlagValue закрепляет семантику детекции справки: -h,
@@ -575,7 +847,8 @@ func validCfg() ApplicationConfig {
 }
 
 // TestValidateApplicationConfig — слой валидации: обязательные параметры,
-// sentinel-ошибка SIGNING_KEY и передача валидной конфигурации без изменений.
+// sentinel-ошибка SIGNING_KEY, инвариант пары доверенного транспорта и
+// передача валидной конфигурации без изменений.
 func TestValidateApplicationConfig(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -587,6 +860,11 @@ func TestValidateApplicationConfig(t *testing.T) {
 			name:    "пустой адрес сервера",
 			mutate:  func(c *ApplicationConfig) { c.ServerRunAddress = "" },
 			wantSub: "server_address",
+		},
+		{
+			name:    "пустой gRPC-адрес",
+			mutate:  func(c *ApplicationConfig) { c.GRPCAddress = "" },
+			wantSub: "grpc_address",
 		},
 		{
 			name:    "пустой базовый URL",
@@ -604,7 +882,36 @@ func TestValidateApplicationConfig(t *testing.T) {
 			wantErr: ErrEmptySigningKey,
 		},
 		{
-			name: "полная конфигурация проходит без изменений",
+			name: "полная конфигурация без доверенного транспорта — проходит",
+		},
+		{
+			name: "задана подсеть без прокси — инвариант пары",
+			mutate: func(c *ApplicationConfig) {
+				_, subnet, _ := net.ParseCIDR("10.0.0.0/8") // константа — ошибки нет
+				c.TrustedSubnet = "10.0.0.0/8"
+				c.TrustedSubnetNet = subnet
+			},
+			wantSub: "задана доверенная подсеть",
+		},
+		{
+			name: "заданы прокси без подсети — инвариант пары",
+			mutate: func(c *ApplicationConfig) {
+				_, proxy, _ := net.ParseCIDR("127.0.0.1/32")
+				c.TrustedProxies = "127.0.0.1"
+				c.TrustedProxiesNets = []*net.IPNet{proxy}
+			},
+			wantSub: "задан список доверенных прокси",
+		},
+		{
+			name: "пара задана вместе — проходит без изменений",
+			mutate: func(c *ApplicationConfig) {
+				_, subnet, _ := net.ParseCIDR("10.0.0.0/8")
+				_, proxy, _ := net.ParseCIDR("127.0.0.1/32")
+				c.TrustedSubnet = "10.0.0.0/8"
+				c.TrustedSubnetNet = subnet
+				c.TrustedProxies = "127.0.0.1"
+				c.TrustedProxiesNets = []*net.IPNet{proxy}
+			},
 		},
 	}
 
@@ -639,6 +946,7 @@ func TestLoadApplicationConfig(t *testing.T) {
 		t.Setenv("SIGNING_KEY", "test-signing-key")
 		t.Setenv("LOG_LEVEL", "warn")
 		t.Setenv("TRUSTED_SUBNET", "10.0.0.0/8")
+		t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 		path := writeConfigFile(t, `{"server_address": ":9100", "base_url": "http://file.example"}`)
 
 		oldArgs := os.Args
@@ -648,9 +956,12 @@ func TestLoadApplicationConfig(t *testing.T) {
 		cfg, err := LoadApplicationConfig()
 		require.NoError(t, err)
 
-		// Разобранная подсеть входит в ожидание как значение: слой чтения
-		// обязан не только сохранить строку, но и заполнить TrustedSubnetNet.
+		// Разобранные параметры доверенного транспорта входят в ожидание как
+		// значения: слой чтения обязан не только сохранить строки, но и
+		// заполнить TrustedSubnetNet и TrustedProxiesNets.
 		_, wantNet, err := net.ParseCIDR("10.0.0.0/8")
+		require.NoError(t, err)
+		_, wantProxy, err := net.ParseCIDR("127.0.0.1/32")
 		require.NoError(t, err)
 
 		want := wantCfg(func(w *ApplicationConfig) {
@@ -660,6 +971,8 @@ func TestLoadApplicationConfig(t *testing.T) {
 			w.SigningKey = []byte("test-signing-key")
 			w.TrustedSubnet = "10.0.0.0/8"
 			w.TrustedSubnetNet = wantNet
+			w.TrustedProxies = "127.0.0.1"
+			w.TrustedProxiesNets = []*net.IPNet{wantProxy}
 		})
 		assert.Equal(t, want, cfg)
 	})

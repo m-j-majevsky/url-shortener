@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -54,6 +55,23 @@ type Observer interface {
 // точка диспетчеризации событий аудита. Реализуется Broadcaster'ом.
 type Notifier interface {
 	Notify(event AuditEvent)
+}
+
+// Emit формирует событие аудита (метка времени, действие, пользователь,
+// URL) и отправляет его наблюдателям через notifier. Общая точка
+// диспетчеризации событий для транспортных слоёв: HTTP- и gRPC-хендлеры
+// эмитят события одинаково. При notifier == nil (аудит не настроен)
+// вызов — no-op.
+func Emit(notifier Notifier, action, userID, url string) {
+	if notifier == nil {
+		return
+	}
+	notifier.Notify(AuditEvent{
+		TS:     time.Now().Unix(),
+		Action: action,
+		UserID: userID,
+		URL:    url,
+	})
 }
 
 // Ёмкости каналов Broadcaster'а подобраны с расчётом на всплески нагрузки:

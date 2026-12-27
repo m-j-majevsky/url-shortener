@@ -1,5 +1,6 @@
 // Package logger инициализирует zap-логгер сервиса: production-конфигурация,
-// уровень логирования задаётся строкой, время — в UTC (формат ISO8601).
+// уровень логирования задаётся строкой, время — в формате ISO8601
+// с локальным смещением зоны (UTC не применяется).
 package logger
 
 import (
@@ -21,7 +22,7 @@ func Initialize(level string) (*zap.Logger, error) {
 	cfg := zap.NewProductionConfig()
 	// устанавливаем уровень
 	cfg.Level = lvl
-	// настраиваем привычный формат логирования времени в UTC
+	// настраиваем формат времени: ISO8601 с локальным смещением зоны
 	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	// создаём логгер на основе конфигурации
 	zl, err := cfg.Build()
