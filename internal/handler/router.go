@@ -1,9 +1,10 @@
 // Package handler содержит HTTP-обработчики сервиса и сборку маршрутов:
 // сокращение ссылок по одной и батчем, редирект, список и удаление
 // ссылок пользователя, проверку доступности БД, статистику сервиса
-// (внутренний API с ограничением по доверенной подсети); поверх
-// маршрутов — middleware cookie-аутентификации, доверенной подсети
-// и сжатия gzip.
+// (внутренний API с двухбарьерным ограничением: источник запроса — из
+// списка доверенных прокси, клиентский IP из заголовка — из доверенной
+// подсети); поверх маршрутов — middleware cookie-аутентификации,
+// доверенных прокси и сжатия gzip.
 package handler
 
 import (
@@ -140,26 +141,25 @@ func NewUserCookieParams(cfg config.ApplicationConfig) UserCookieParams {
 
 // RouterParams — параметры сборки роутера; заполняется NewRouterParams.
 type RouterParams struct {
-	Service    Shortener
-	Logger     *zap.Logger
-	BaseURL    string
-	UserCookie UserCookieParams
-	// TrustedSubnet — доверенная подсеть внутреннего API (/api/internal/stats).
-	// nil (значение по умолчанию) означает, что доступ к внутреннему API
-	// закрыт для любого запроса.
-	TrustedSubnet *net.IPNet
-	Auditor       audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён.
+	Service        Shortener
+	Logger         *zap.Logger
+	BaseURL        string
+	UserCookie     UserCookieParams
+	TrustedProxies []*net.IPNet   // сети доверенных прокси внутреннего API
+	TrustedSubnet  *net.IPNet     // доверенная подсеть клиентов внутреннего API
+	Auditor        audit.Notifier // nil (значение по умолчанию) означает, что аудит отключён
 }
 
 // NewRouterParams формирует RouterParams из конфигурации, сервиса, аудитора и логгера.
 func NewRouterParams(cfg config.ApplicationConfig, svc Shortener, auditor audit.Notifier, log *zap.Logger) RouterParams {
 	return RouterParams{
-		Service:       svc,
-		Logger:        log,
-		BaseURL:       cfg.TargetBaseURL,
-		UserCookie:    NewUserCookieParams(cfg),
-		TrustedSubnet: cfg.TrustedSubnetNet,
-		Auditor:       auditor,
+		Service:        svc,
+		Logger:         log,
+		BaseURL:        cfg.TargetBaseURL,
+		UserCookie:     NewUserCookieParams(cfg),
+		TrustedProxies: cfg.TrustedProxiesNets,
+		TrustedSubnet:  cfg.TrustedSubnetNet,
+		Auditor:        auditor,
 	}
 }
 
@@ -239,12 +239,13 @@ func NewRouter(params RouterParams) *Router {
 		})
 	})
 
-	// Внутренний API: доступ ограничен доверенной подсетью (заголовок X-Real-IP);
-	// незаданная подсеть закрывает эндпоинт для любого запроса (fail-closed).
-	// Cookie-аутентификация здесь не применяется: эндпоинт защищён подсетью,
-	// а не пользовательским идентификатором.
+	// Внутренний API: доступ ограничен двумя барьерами — запрос должен
+	// прийти от доверенного прокси (RemoteAddr из списка TrustedProxies),
+	// а клиентский IP из заголовка X-Real-IP — попасть в доверенную
+	// подсеть. Cookie-аутентификация здесь не применяется: эндпоинт защищён
+	// барьерами, а не пользовательским идентификатором.
 	cr.Route("/api/internal", func(r chi.Router) {
-		r.Use(TrustedSubnetMiddleware(mux.log, params.TrustedSubnet))
+		r.Use(TrustedSubnetMiddleware(mux.log, params.TrustedProxies, params.TrustedSubnet))
 		r.Use(func(next http.Handler) http.Handler {
 			return responseContentTypeMiddleware(next, AppJSON)
 		})
@@ -652,8 +653,9 @@ func (rt *Router) validateTokensToBeDeleted(batch model.TokensToMarkDeleted) err
 
 // stats обрабатывает GET /api/internal/stats: суммарная статистика
 // сервиса — число активных сокращённых URL (мягко удалённые не
-// считаются) и число пользователей. Доступ ограничен доверенной
-// подсетью (TrustedSubnetMiddleware).
+// считаются) и число пользователей. Доступ ограничен двумя барьерами:
+// источник запроса — из списка доверенных прокси, клиентский IP из
+// заголовка — из доверенной подсети (TrustedSubnetMiddleware).
 func (rt *Router) stats(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), procTimeout)
 	defer cancel()

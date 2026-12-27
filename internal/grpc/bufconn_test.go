@@ -619,27 +619,24 @@ func TestConcurrentAnonymousCalls(t *testing.T) {
 	idsByURL := make(map[string]string, workers)
 
 	s.svc.EXPECT().CheckUserExists(mock.Anything, mock.Anything).Return(false, nil).Maybe()
-	// Run исполняется под блокировкой вызова,
-	// ReturnArguments читается сразу после него —
-	// под той же блокировкой, поэтому вызовы не перемешиваются.
-	var createUserCall *mock.Call
-	createUserCall = s.svc.EXPECT().CreateUser(mock.Anything).Times(workers).
-		Run(func(args mock.Arguments) {
+	// RunAndReturn вычисляет возврат на каждый вызов: значения не хранятся
+	// в общих полях мока, поэтому параллельные вызовы не могут выдать
+	// друг другу один ID — у каждого свой результат.
+	s.svc.EXPECT().CreateUser(mock.Anything).RunAndReturn(
+		func(_ context.Context) (string, error) {
 			id := fmt.Sprintf("user-%02d", int(seq.Add(1))-1)
-			createUserCall.ReturnArguments = []interface{}{id, nil}
-		}).Return("", nil)
+			return id, nil
+		}).Times(workers)
 
-	var genCall *mock.Call
-	genCall = s.svc.EXPECT().GenerateAndStore(mock.Anything, mock.Anything, mock.Anything).Times(workers).
-		Run(func(args mock.Arguments) {
-			longURL, userID := args.String(1), args.String(2)
+	s.svc.EXPECT().GenerateAndStore(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, longURL, userID string) (string, error) {
 			mu.Lock()
 			idsByURL[longURL] = userID
 			mu.Unlock()
 			// Токен короткой ссылки совпадает с URL запроса; для проверки
 			// связки он не нужен — воркер знает свой URL напрямую.
-			genCall.ReturnArguments = []interface{}{longURL, nil}
-		}).Return("", nil)
+			return longURL, nil
+		}).Times(workers)
 
 	type outcome struct {
 		userID string

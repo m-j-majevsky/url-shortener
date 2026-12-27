@@ -9,7 +9,9 @@
 //
 // Покрытие: маршруты и коды ответов всех эндпоинтов, ошибки CookieMiddleware,
 // аудит (сокращение/переход, включён и выключен), gzip (сжатие ответов, распаковка
-// запросов, отказ от сжатия ошибок), лимиты размера тел, валидация токенов.
+// запросов, отказ от сжатия ошибок), лимиты размера тел, валидация токенов,
+// доступ к /api/internal/stats через два барьера доверенного транспорта
+// (RemoteAddr из списка прокси и X-Real-IP из подсети).
 package handler_test
 
 import (
@@ -156,16 +158,18 @@ func (s *RouterTestSuite) newMockStorage() *mocks.MockShortener {
 	return mocks.NewMockShortener(s.T())
 }
 
-// newStatsRouterServer поднимает роутер с заданной доверенной подсетью:
-// точное управление доступом к внутреннему API (/api/internal/stats),
-// которого нет у newMockRouterServer (там подсеть всегда не задана).
-func (s *RouterTestSuite) newStatsRouterServer(svc handler.Shortener, subnet *net.IPNet) *httptest.Server {
+// newStatsRouterServer поднимает роутер с заданными списками доверенного
+// транспорта: точное управление доступом к внутреннему API
+// (/api/internal/stats) через оба барьера middleware, которого нет у
+// newMockRouterServer (там оба списка не заданы).
+func (s *RouterTestSuite) newStatsRouterServer(svc handler.Shortener, proxies []*net.IPNet, subnet *net.IPNet) *httptest.Server {
 	params := handler.RouterParams{
-		Service:       svc,
-		Logger:        zap.NewNop(),
-		BaseURL:       targetBaseURL,
-		UserCookie:    handler.NewUserCookieParams(MakeTestApplicationConfig()),
-		TrustedSubnet: subnet,
+		Service:        svc,
+		Logger:         zap.NewNop(),
+		BaseURL:        targetBaseURL,
+		UserCookie:     handler.NewUserCookieParams(MakeTestApplicationConfig()),
+		TrustedProxies: proxies,
+		TrustedSubnet:  subnet,
 	}
 	ts := httptest.NewServer(handler.NewRouter(params))
 	s.T().Cleanup(ts.Close)
@@ -941,9 +945,16 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 	s.Require().NoError(err)
 	_, ipv6Subnet, err := net.ParseCIDR("2001:db8::/32")
 	s.Require().NoError(err)
+	// httptest-клиенты приходят с RemoteAddr 127.0.0.1: loopbackProxy
+	// пропускает барьер 1, foreignProxy — нет.
+	_, loopbackProxy, err := net.ParseCIDR("127.0.0.1/32")
+	s.Require().NoError(err)
+	_, foreignProxy, err := net.ParseCIDR("192.168.0.0/16")
+	s.Require().NoError(err)
 
 	tests := []struct {
 		name       string
+		proxies    []*net.IPNet
 		subnet     *net.IPNet
 		realIP     string // пустая строка — заголовок не отправляется
 		expect     func(m *mocks.MockShortener)
@@ -952,9 +963,10 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 		erJSON     string // точный JSON при 200; пустая — не проверяется
 	}{
 		{
-			name:   "IPv4-клиент внутри IPv4-подсети",
-			subnet: ipv4Subnet,
-			realIP: "10.1.2.3",
+			name:    "IPv4-клиент внутри IPv4-подсети",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "10.1.2.3",
 			expect: func(m *mocks.MockShortener) {
 				m.EXPECT().Stats(mock.Anything).Return(model.StatsRes{URLs: 42, Users: 7}, nil).Once()
 			},
@@ -962,18 +974,20 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 			erJSON: `{"urls":42,"users":7}`,
 		},
 		{
-			name:   "IPv4-клиент вне IPv4-подсети",
-			subnet: ipv4Subnet,
-			realIP: "192.0.2.1",
+			name:    "IPv4-клиент вне IPv4-подсети",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "192.0.2.1",
 			// Сервис не должен вызываться: заготовок нет —
 			// вызов уронит тест паникой
 			erCode:     http.StatusForbidden,
 			erContains: "доступ запрещён",
 		},
 		{
-			name:   "IPv6-клиент внутри IPv6-подсети",
-			subnet: ipv6Subnet,
-			realIP: "2001:db8::1",
+			name:    "IPv6-клиент внутри IPv6-подсети",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv6Subnet,
+			realIP:  "2001:db8::1",
 			expect: func(m *mocks.MockShortener) {
 				m.EXPECT().Stats(mock.Anything).Return(model.StatsRes{URLs: 1, Users: 2}, nil).Once()
 			},
@@ -981,15 +995,17 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 			erJSON: `{"urls":1,"users":2}`,
 		},
 		{
-			name:   "IPv6-клиент при IPv4-подсети",
-			subnet: ipv4Subnet,
-			realIP: "2001:db8::1",
-			erCode: http.StatusForbidden,
+			name:    "IPv6-клиент при IPv4-подсети",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "2001:db8::1",
+			erCode:  http.StatusForbidden,
 		},
 		{
-			name:   "IPv4-mapped IPv6 внутри IPv4-подсети",
-			subnet: ipv4Subnet,
-			realIP: "::ffff:10.1.2.3",
+			name:    "IPv4-mapped IPv6 внутри IPv4-подсети",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "::ffff:10.1.2.3",
 			expect: func(m *mocks.MockShortener) {
 				m.EXPECT().Stats(mock.Anything).Return(model.StatsRes{URLs: 3, Users: 5}, nil).Once()
 			},
@@ -997,26 +1013,54 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 			erJSON: `{"urls":3,"users":5}`,
 		},
 		{
-			name:   "заголовок X-Real-IP отсутствует",
-			subnet: ipv4Subnet,
-			erCode: http.StatusForbidden,
+			name:    "заголовок X-Real-IP отсутствует",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			erCode:  http.StatusForbidden,
 		},
 		{
-			name:   "заголовок X-Real-IP не является IP-адресом",
-			subnet: ipv4Subnet,
-			realIP: "not-an-ip",
-			erCode: http.StatusForbidden,
+			name:    "заголовок X-Real-IP не является IP-адресом",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "not-an-ip",
+			erCode:  http.StatusForbidden,
 		},
 		{
-			name:   "подсеть не задана — запрет для любого запроса",
-			subnet: nil,
-			realIP: "10.1.2.3",
-			erCode: http.StatusForbidden,
-		},
-		{
-			name:   "ошибка хранилища",
+			name:   "прокси не заданы при заданной подсети — барьер 1 отклоняет",
 			subnet: ipv4Subnet,
 			realIP: "10.1.2.3",
+			// Валидация конфига не допускает такую пару, но middleware —
+			// защита в глубину: без списка прокси запрос отклоняется
+			// независимо от X-Real-IP.
+			erCode: http.StatusForbidden,
+		},
+		{
+			name:    "RemoteAddr вне списка прокси — барьер 1 отклоняет",
+			proxies: []*net.IPNet{foreignProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "10.1.2.3",
+			// X-Real-IP в доверенной подсети не спасает: доверять
+			// заголовку можно только запросам от прокси из списка.
+			erCode: http.StatusForbidden,
+		},
+		{
+			name:    "прокси заданы, подсеть не задана — барьер 2 отклоняет",
+			proxies: []*net.IPNet{loopbackProxy},
+			realIP:  "10.1.2.3",
+			erCode:  http.StatusForbidden,
+		},
+		{
+			name:    "подсеть и прокси не заданы — запрет для любого запроса",
+			proxies: nil,
+			subnet:  nil,
+			realIP:  "10.1.2.3",
+			erCode:  http.StatusForbidden,
+		},
+		{
+			name:    "ошибка хранилища",
+			proxies: []*net.IPNet{loopbackProxy},
+			subnet:  ipv4Subnet,
+			realIP:  "10.1.2.3",
 			expect: func(m *mocks.MockShortener) {
 				m.EXPECT().Stats(mock.Anything).Return(model.StatsRes{}, fmt.Errorf("storage down")).Once()
 			},
@@ -1030,7 +1074,7 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 			if tc.expect != nil {
 				tc.expect(m)
 			}
-			ts := s.newStatsRouterServer(m, tc.subnet)
+			ts := s.newStatsRouterServer(m, tc.proxies, tc.subnet)
 
 			req := resty.New().R()
 			if tc.realIP != "" {
@@ -1057,12 +1101,16 @@ func (s *RouterTestSuite) TestInternalStats_Mock() {
 func (s *RouterTestSuite) TestInternalStats_LocalService() {
 	_, subnet, err := net.ParseCIDR("10.0.0.0/8")
 	s.Require().NoError(err)
+	// httptest-клиент приходит с RemoteAddr 127.0.0.1 — в этом тесте он
+	// и есть доверенный прокси.
+	_, proxy, err := net.ParseCIDR("127.0.0.1/32")
+	s.Require().NoError(err)
 
 	svcCfg := service.DefaultShortenerConfig()
 	svcCfg.Storage = s.storage
 	svc, err := service.NewShortener(svcCfg)
 	s.Require().NoError(err)
-	ts := s.newStatsRouterServer(svc, subnet)
+	ts := s.newStatsRouterServer(svc, []*net.IPNet{proxy}, subnet)
 
 	resp, err := resty.New().R().SetHeader("X-Real-IP", "10.1.2.3").Get(ts.URL + "/api/internal/stats")
 	s.Require().NoError(err)
