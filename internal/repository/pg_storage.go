@@ -332,3 +332,20 @@ func (s *pgStorage) MarkUserURLsDeleted(ctx context.Context, batch ToMarkDeleted
 
 	return nil
 }
+
+// Stats возвращает количество активных (не удалённых) URL
+// и число пользователей. Активными считаются строки с is_deleted = FALSE:
+// мягко удалённые записи в счётчик URL не попадают, пользовательский
+// счётчик при этом не меняется — удаление ссылок не трогает таблицу users.
+// Оба счётчика читаются одним запросом с подзапросами —
+// один round-trip вместо двух.
+func (s *pgStorage) Stats(ctx context.Context) (urls, users int, err error) {
+	const q = `SELECT (SELECT count(*) FROM shorten_urls WHERE is_deleted <> TRUE),
+	           (SELECT count(*) FROM users)`
+
+	if err := s.db.QueryRow(ctx, q).Scan(&urls, &users); err != nil {
+		return 0, 0, fmt.Errorf("ошибка запроса статистики: %w", err)
+	}
+
+	return urls, users, nil
+}

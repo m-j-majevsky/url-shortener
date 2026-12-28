@@ -1,6 +1,6 @@
 // Package service реализует бизнес-логику сокращения URL поверх хранилища:
-// генерацию токенов, разрешение конфликтов, пакетные операции
-// и асинхронный процессор удаления токенов.
+// генерацию токенов, разрешение конфликтов, пакетные операции,
+// получение статистики и асинхронный процессор удаления токенов.
 package service
 
 import (
@@ -83,6 +83,13 @@ type StoragePinger interface {
 	Ping(ctx context.Context) error
 }
 
+// StatsProvider — сбор статистики сервиса.
+type StatsProvider interface {
+	// Stats возвращает количество активных сокращённых URL
+	// (не помеченных удалёнными) и число зарегистрированных пользователей.
+	Stats(ctx context.Context) (int, int, error)
+}
+
 // Storage — композиция всех интерфейсов хранилища, используемых сервисом.
 // Используется в ShortenerConfig для передачи хранилища в сервис.
 type Storage interface {
@@ -92,6 +99,7 @@ type Storage interface {
 	UserStore
 	StorageCleaner
 	StoragePinger
+	StatsProvider
 }
 
 // ShortenerConfig — конфигурация сервиса. Собирается DefaultShortenerConfig
@@ -332,6 +340,17 @@ func (s *Shortener) Resolve(ctx context.Context, token string) (string, error) {
 // Ping проверяет доступность хранилища.
 func (s *Shortener) Ping(ctx context.Context) error {
 	return s.config.Storage.Ping(ctx)
+}
+
+// Stats возвращает количество активных сокращённых URL и число
+// пользователей в сервисе. Активными считаются URL, не помеченные
+// удалёнными; удаление ссылок не уменьшает число пользователей.
+func (s *Shortener) Stats(ctx context.Context) (model.StatsRes, error) {
+	urls, users, err := s.config.Storage.Stats(ctx)
+	if err != nil {
+		return model.StatsRes{}, fmt.Errorf("ошибка хранилища: %w", err)
+	}
+	return model.StatsRes{URLs: urls, Users: users}, nil
 }
 
 // CheckUserExists проверяет, существует ли пользователь с идентификатором userID.

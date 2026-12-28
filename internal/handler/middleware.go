@@ -2,8 +2,8 @@ package handler
 
 import (
 	"compress/gzip"
-	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -293,8 +293,94 @@ func CookieMiddleware(log *zap.Logger, users UserRegistrator, params UserCookieP
 				}
 			}
 
-			ctx := context.WithValue(r.Context(), userIDKey, userID)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(auth.WithUserID(r.Context(), userID)))
+		})
+	}
+}
+
+// Ограничение доступа к внутреннему API
+
+// realIPHeader — HTTP-заголовок с IP-адресом клиента.
+const realIPHeader = "X-Real-IP"
+
+// TrustedSubnetMiddleware возвращает middleware ограничения доступа к
+// внутренним эндпоинтам. Доступ даётся запросу, прошедшему оба барьера:
+//
+//  1. фактический отправитель запроса (r.RemoteAddr) принадлежит списку
+//     доверенных прокси proxies;
+//  2. клиентский IP из заголовка X-Real-IP принадлежит доверенной подсети
+//     subnet — семантика прежнего единственного параметра.
+//
+// Правило fail-closed на всех уровнях: не задан любой из списков
+// (proxies пуст или subnet == nil), RemoteAddr не разобрался, заголовок
+// отсутствует или не является IP-адресом, адрес вне подсети — запрос
+// получает 403 Forbidden. Проверка принадлежности — net.IPNet.Contains:
+// работает и для IPv4, и для IPv6 адресов и подсетей.
+//
+// Инвариант пары (оба списка заданы или оба не заданы) гарантируется
+// конфигом. Проверки незаданных списков ниже сохранены как защита в глубину.
+//
+// Каждый отказ фиксируется записью уровня Debug с причиной, значением
+// заголовка X-Real-IP и фактическим адресом отправителя (remote_addr).
+// Барьеры проверяются по порядку; причина в логе соответствует первому
+// сработавшему барьеру.
+func TrustedSubnetMiddleware(log *zap.Logger, proxies []*net.IPNet, subnet *net.IPNet) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// RemoteAddr — "host:port"; разбирается только хост-часть.
+			// Не разобравшийся адрес не пропускается:
+			// ParseIP вернёт nil и сработает отказ.
+			remoteHost, _, _ := net.SplitHostPort(r.RemoteAddr)
+			remoteIP := net.ParseIP(remoteHost)
+
+			fail := func(reason string) {
+				log.Debug("доступ к внутреннему API запрещён",
+					zap.String("real_ip", r.Header.Get(realIPHeader)),
+					zap.String("remote_addr", r.RemoteAddr),
+					zap.String("reason", reason),
+				)
+				http.Error(w, "доступ запрещён", http.StatusForbidden)
+			}
+
+			// Барьер 1: верить заголовку можно только запросам от доверенных
+			// прокси; без списка или с не разобравшимся RemoteAddr — отказ.
+			if len(proxies) == 0 {
+				fail("список доверенных прокси не задан")
+				return
+			}
+			if remoteIP == nil {
+				fail("адрес отправителя не разобран")
+				return
+			}
+			fromProxy := false
+			for _, proxy := range proxies {
+				if proxy.Contains(remoteIP) {
+					fromProxy = true
+					break
+				}
+			}
+			if !fromProxy {
+				fail("запрос не от доверенного прокси")
+				return
+			}
+
+			// Барьер 2: клиентский IP из заголовка — в доверенной подсети.
+			ip := net.ParseIP(r.Header.Get(realIPHeader))
+			if subnet == nil || ip == nil || !subnet.Contains(ip) {
+				var reason string
+				switch {
+				case subnet == nil:
+					reason = "доверенная подсеть не задана"
+				case ip == nil:
+					reason = "заголовок отсутствует или не является IP-адресом"
+				default:
+					reason = "адрес вне доверенной подсети"
+				}
+				fail(reason)
+				return
+			}
+
+			next.ServeHTTP(w, r)
 		})
 	}
 }

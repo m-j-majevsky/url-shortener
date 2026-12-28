@@ -255,3 +255,49 @@ func TestPgStorage_Integration_Deletion_Semantics(t *testing.T) {
 	var errTNF *ErrTokenNotFound
 	require.ErrorAs(t, err, &errTNF)
 }
+
+// Статистика на живой БД: оба счётчика одним запросом, исключение
+// мягко удалённых URL, устойчивость пользовательского счётчика
+// к мягкому и жёсткому удалению.
+func TestPgStorage_Integration_Stats(t *testing.T) {
+	storage := newIntegrationPgStorage(t)
+	ctx := t.Context()
+
+	// users накапливаются между тестами suite'а (TRUNCATE снимает только
+	// shorten_urls), поэтому пользовательский счётчик проверяем по приросту
+	_, users0, err := storage.Stats(ctx)
+	require.NoError(t, err)
+
+	urls, users, err := storage.Stats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, urls)
+
+	user1, err := storage.CreateUser(ctx)
+	require.NoError(t, err)
+	user2, err := storage.CreateUser(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, storage.Store(ctx, tok, url, user1))
+	require.NoError(t, storage.Store(ctx, "mailTOK", "https://mail.ru", user2))
+
+	urls, users, err = storage.Stats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, urls)
+	assert.Equal(t, users0+2, users)
+
+	// Мягкое удаление убирает URL из статистики, пользователь остаётся
+	require.NoError(t, storage.MarkUserURLsDeleted(ctx, ToMarkDeletedReqBatch{
+		{Token: tok, UserID: user1},
+	}))
+	urls, users, err = storage.Stats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, urls)
+	assert.Equal(t, users0+2, users)
+
+	// Жёсткое удаление убирает строку целиком, пользователь по-прежнему учтён
+	require.NoError(t, storage.DeleteByTokens(ctx, []string{tok}))
+	urls, users, err = storage.Stats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, urls)
+	assert.Equal(t, users0+2, users)
+}

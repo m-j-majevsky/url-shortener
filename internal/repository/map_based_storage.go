@@ -470,6 +470,27 @@ func (s *LocalStorage) MarkUserURLsDeleted(_ context.Context, batch ToMarkDelete
 	return nil
 }
 
+// Stats возвращает количество активных (не удалённых) URL
+// и число пользователей. Активными считаются записи data,
+// не помеченные в deleted: мягко удалённые в счётчик URL не попадают,
+// запись пользователя при этом сохраняется. Счёт URL идёт циклом по data,
+// а не разностью длин: importRepr старого формата (пустой original_url)
+// оставляет в deleted токены, которых в data нет — разность длин
+// была бы меньше фактического числа активных записей.
+func (s *LocalStorage) Stats(_ context.Context) (urls, users int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for tok := range s.data {
+		if !s.deleted[tok] {
+			urls++
+		}
+	}
+	users = len(s.users)
+
+	return urls, users, nil
+}
+
 // Ping проверяет доступность хранилища.
 // Хранилище целиком в памяти и всегда доступно.
 func (s *LocalStorage) Ping(_ context.Context) error {

@@ -384,7 +384,8 @@ func waitSubprocessMarker(t *testing.T, mu *sync.Mutex, lines *[]string, marker 
 // TestRunGracefulShutdownEmergencyExitOnSecondSignal: поднимает сервер с
 // зависшим обработчиком, включает аварийный выход (startEmergencyExit) и
 // входит в runGracefulShutdown с малым порогом предупреждения — так же, как
-// это делает main после первого сигнала. Состояние «после первого сигнала»
+// это делает main после начала штатной остановки (сигнал ОС или сбой
+// транспорта, см. waitTransportStop). Состояние «после первого сигнала»
 // достигается этими вызовами, поэтому реальный сигнал от родителя для
 // процесса — «повторный».
 // Перед вызовом runGracefulShutdown процесс дожидается входа родительского
